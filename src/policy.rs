@@ -6149,12 +6149,14 @@ fn score_package_exec<'a>(
     let on_path = command_on_path(name, local);
     let walk = !matches!(parsed.tool, ExecTool::Pnpm);
     let bin = local_bin(&parsed.start, name, walk);
-    let script = bin.as_deref().filter(|path| hook_executable(path));
     match parsed.tool {
         ExecTool::Npx | ExecTool::Npm => {
             if on_path {
                 score_exec_command(policy, tool_name, &parsed.command, depth, local, git, best);
-            } else if let Some(path) = script {
+            } else if let Some(path) = bin
+                .as_deref()
+                .filter(|path| npm_local_bin_runs(path, local))
+            {
                 score_exec_file(policy, tool_name, path, depth, local, git, best);
             }
         }
@@ -6162,17 +6164,43 @@ fn score_package_exec<'a>(
             if !package_json_above(&parsed.start) {
                 return;
             }
-            if let Some(path) = script {
-                score_exec_file(policy, tool_name, path, depth, local, git, best);
-            } else if bin.is_none() && on_path {
-                score_exec_command(policy, tool_name, &parsed.command, depth, local, git, best);
+            // `cmd.exe` runs a builtin before any shim. Every other name
+            // uses `name.cmd` in `.bin` when that file exists, then a
+            // program already on `PATH`, then an extensionless `#!` file.
+            #[cfg(windows)]
+            {
+                if let Some(path) = pnpm_windows_bin(&parsed.start, name, on_path, local) {
+                    score_exec_file(policy, tool_name, &path, depth, local, git, best);
+                } else if on_path || windows_cmd_builtin(name) {
+                    score_exec_command(policy, tool_name, &parsed.command, depth, local, git, best);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if let Some(path) = bin.as_deref().filter(|path| hook_executable(path)) {
+                    score_exec_file(policy, tool_name, path, depth, local, git, best);
+                } else if bin.is_none() && on_path {
+                    score_exec_command(policy, tool_name, &parsed.command, depth, local, git, best);
+                }
             }
         }
         ExecTool::Bunx => {
-            if let Some(path) = script {
-                score_exec_file(policy, tool_name, path, depth, local, git, best);
-            } else if bin.is_none() && on_path {
-                score_exec_command(policy, tool_name, &parsed.command, depth, local, git, best);
+            // bunx runs `name.cmd`. An extensionless file is not that program.
+            #[cfg(windows)]
+            {
+                if let Some(path) = local_pathext_bin(&parsed.start, name, walk, local) {
+                    score_exec_file(policy, tool_name, &path, depth, local, git, best);
+                } else if on_path {
+                    score_exec_command(policy, tool_name, &parsed.command, depth, local, git, best);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if let Some(path) = bin.as_deref().filter(|path| hook_executable(path)) {
+                    score_exec_file(policy, tool_name, path, depth, local, git, best);
+                } else if bin.is_none() && on_path {
+                    score_exec_command(policy, tool_name, &parsed.command, depth, local, git, best);
+                }
             }
         }
     }
@@ -6324,10 +6352,69 @@ fn command_on_path(name: &str, env: &[(String, String)]) -> bool {
     } else {
         return false;
     };
+    let exts = path_extensions(env);
     std::env::split_paths(path_var).any(|dir| {
-        let candidate = dir.join(name);
-        candidate.is_file() && hook_executable(&candidate)
+        executable_file(&dir.join(name))
+            || exts
+                .iter()
+                .any(|ext| executable_file(&dir.join(format!("{name}{ext}"))))
     })
+}
+
+fn executable_file(path: &std::path::Path) -> bool {
+    path.is_file() && hook_executable(path)
+}
+
+/// npm on Windows runs `name.exe` and `name.cmd`, not an extensionless file.
+fn npm_local_bin_runs(path: &std::path::Path, env: &[(String, String)]) -> bool {
+    if !hook_executable(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        path_extensions(env)
+            .iter()
+            .any(|item| item.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, env);
+        true
+    }
+}
+
+/// Windows resolves `echo` to `echo.exe`. `PATHEXT` is that suffix list.
+fn path_extensions(env: &[(String, String)]) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let owned;
+        let raw = if let Some(value) = last_assignment(env, "PATHEXT") {
+            value
+        } else if let Ok(value) = std::env::var("PATHEXT") {
+            owned = value;
+            owned.as_str()
+        } else {
+            ".COM;.EXE;.BAT;.CMD"
+        };
+        raw.split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| {
+                if ext.starts_with('.') {
+                    ext.to_string()
+                } else {
+                    format!(".{ext}")
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = env;
+        Vec::new()
+    }
 }
 
 fn local_bin(start: &std::path::Path, name: &str, walk: bool) -> Option<std::path::PathBuf> {
@@ -6344,6 +6431,115 @@ fn local_bin(start: &std::path::Path, name: &str, walk: bool) -> Option<std::pat
             return None;
         }
     }
+}
+
+/// `pnpm exec` on Windows. A `cmd` builtin ignores the shim. Otherwise
+/// `name.cmd` wins, then a program already on `PATH`, then `#!`.
+#[cfg(windows)]
+fn pnpm_windows_bin(
+    start: &std::path::Path,
+    name: &str,
+    on_path: bool,
+    env: &[(String, String)],
+) -> Option<std::path::PathBuf> {
+    if windows_cmd_builtin(name) {
+        return None;
+    }
+    if let Some(path) = local_pathext_bin(start, name, false, env) {
+        return Some(path);
+    }
+    if on_path {
+        return None;
+    }
+    local_bin(start, name, false).filter(|path| file_starts_with_shebang(path))
+}
+
+/// First `PATHEXT` file in `node_modules/.bin`, in that suffix order.
+#[cfg(windows)]
+fn local_pathext_bin(
+    start: &std::path::Path,
+    name: &str,
+    walk: bool,
+    env: &[(String, String)],
+) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let exts = path_extensions(env);
+    let mut dir = start.to_path_buf();
+    loop {
+        let bin_dir = dir.join("node_modules").join(".bin");
+        for ext in &exts {
+            let candidate = bin_dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if !walk || !dir.pop() {
+            return None;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn file_starts_with_shebang(path: &std::path::Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 2];
+    std::io::Read::read_exact(&mut file, &mut buf).is_ok() && buf == *b"#!"
+}
+
+/// These `cmd.exe` commands run before `PATH` and before a `.cmd` shim.
+#[cfg(windows)]
+fn windows_cmd_builtin(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "assoc"
+            | "break"
+            | "call"
+            | "cd"
+            | "chcp"
+            | "chdir"
+            | "cls"
+            | "color"
+            | "copy"
+            | "date"
+            | "del"
+            | "dir"
+            | "echo"
+            | "endlocal"
+            | "erase"
+            | "exit"
+            | "for"
+            | "ftype"
+            | "goto"
+            | "if"
+            | "md"
+            | "mkdir"
+            | "mklink"
+            | "move"
+            | "path"
+            | "pause"
+            | "popd"
+            | "prompt"
+            | "pushd"
+            | "rd"
+            | "rem"
+            | "ren"
+            | "rename"
+            | "rmdir"
+            | "set"
+            | "setlocal"
+            | "shift"
+            | "start"
+            | "time"
+            | "title"
+            | "type"
+            | "ver"
+            | "verify"
+            | "vol"
+    )
 }
 
 fn package_json_above(start: &std::path::Path) -> bool {
@@ -15692,12 +15888,13 @@ fn score_cargo_build_script<'a>(
     scan_isolated(policy, tool_name, &commands, depth, local, git, best);
 }
 
-/// `cargo run` and `cargo test` run the closest `cfg(unix)` `runner`.
-/// Cargo reads `.cargo/config` before `.cargo/config.toml`, then walks
-/// toward the filesystem root from the working directory. The manifest
-/// directory is not that walk. `cargo build` does not run it. `run`
-/// needs a bin. `test` needs a bin, a lib, or an integration test. A
-/// workspace with no root package uses its members.
+/// `cargo run` and `cargo test` run the closest runner for this
+/// target, `cfg(unix)` or `cfg(windows)`. Cargo reads `.cargo/config`
+/// before `.cargo/config.toml`, then walks toward the filesystem root
+/// from the working directory. The manifest directory is not that
+/// walk. `cargo build` does not run it. `run` needs a bin. `test`
+/// needs a bin, a lib, or an integration test. A workspace with no
+/// root package uses its members.
 #[allow(clippy::too_many_arguments)]
 fn score_cargo_runner<'a>(
     policy: &'a Policy,
@@ -15900,17 +16097,21 @@ fn cargo_alias_value(text: &str, name: &str) -> Option<String> {
     found
 }
 
-fn cargo_unix_runner(text: &str) -> Option<String> {
-    if !cfg!(unix) {
-        return None;
-    }
+fn cargo_host_runner(text: &str) -> Option<String> {
+    let cfg_name = if cfg!(windows) {
+        "cfg(windows)"
+    } else {
+        "cfg(unix)"
+    };
+    let quoted = format!("target.'{cfg_name}'");
+    let escaped = format!("target.\"{cfg_name}\"");
     let mut section = false;
     let mut runner = None;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') && line.ends_with(']') {
             let name = &line[1..line.len() - 1];
-            section = name == "target.'cfg(unix)'" || name == "target.\"cfg(unix)\"";
+            section = name == quoted || name == escaped;
             continue;
         }
         if !section {
@@ -16197,9 +16398,6 @@ fn cargo_dir_has_rs(dir: &std::path::Path) -> bool {
 }
 
 fn cargo_runner_command(dir: Option<&str>) -> Option<String> {
-    if !cfg!(unix) {
-        return None;
-    }
     let mut current = shell_dir(dir);
     for _ in 0..64 {
         let plain = current.join(".cargo/config");
@@ -16213,7 +16411,7 @@ fn cargo_runner_command(dir: Option<&str>) -> Option<String> {
         };
         if let Some(path) = chosen
             && let Some(text) = read_capped_text(&path)
-            && let Some(command) = cargo_unix_runner(&text)
+            && let Some(command) = cargo_host_runner(&text)
         {
             return Some(command);
         }
@@ -31584,6 +31782,11 @@ mod tests {
     /// `pnpm exec` and `bunx` run the local bin first. `pnpm` does
     /// nothing without a `package.json`. `-c` and `--call` run that
     /// string. A bin that is not executable does not run.
+    /// On Windows, `npx` and `bunx` run `name.cmd`, not an extensionless
+    /// file. `pnpm` runs an extensionless `#!` file when that name is
+    /// not a `cmd` builtin and not already on `PATH`. `echo` is a
+    /// builtin, so that shim does not run. A mode `644` file still runs
+    /// there, because this process has no Unix mode bits.
     #[test]
     fn package_exec_scores_the_command_the_host_runs() {
         let policy = Policy::shipped("tool-gate").expect("tool-gate");
@@ -31617,14 +31820,19 @@ mod tests {
         let proj_s = plain_script_path(&proj);
         let empty_s = plain_script_path(&empty);
         let push = "git push origin main";
+        // Windows npx and bunx do not run an extensionless file in `.bin`.
+        let npm_bin = if cfg!(unix) { Some("git.push") } else { None };
+        // `echo` is a cmd builtin. pnpm runs the other extensionless shims.
+        let pnpm_echo = if cfg!(unix) { Some("git.push") } else { None };
+        let pnpm_quiet = if cfg!(unix) { None } else { Some("git.push") };
         let cases = [
             (
                 format!("cd {proj_s} && npx --no-install hostprobe"),
-                Some("git.push"),
+                npm_bin,
             ),
             (
                 format!("cd {proj_s}/sub && npx --no-install hostprobe"),
-                Some("git.push"),
+                npm_bin,
             ),
             (format!("cd {proj_s} && npx --no-install echo hi"), None),
             (
@@ -31635,19 +31843,19 @@ mod tests {
             (format!("cd {proj_s} && npx --no-install nosuchbin"), None),
             (
                 format!("cd {proj_s} && npm exec --offline -- hostprobe"),
-                Some("git.push"),
+                npm_bin,
             ),
             (
                 format!("cd {proj_s} && npm x --offline -- hostprobe"),
-                Some("git.push"),
+                npm_bin,
             ),
             (
                 format!("cd {root_s} && npm exec --prefix proj --offline -- hostprobe"),
-                Some("git.push"),
+                npm_bin,
             ),
             (
                 format!("cd {root_s} && npm exec --prefix=proj --offline -- hostprobe"),
-                Some("git.push"),
+                npm_bin,
             ),
             (
                 format!("cd {empty_s} && npm exec --offline -c '{push}'"),
@@ -31666,10 +31874,7 @@ mod tests {
                 format!("cd {proj_s} && pnpm exec hostprobe"),
                 Some("git.push"),
             ),
-            (
-                format!("cd {proj_s} && pnpm exec echo hi"),
-                Some("git.push"),
-            ),
+            (format!("cd {proj_s} && pnpm exec echo hi"), pnpm_echo),
             (format!("cd {proj_s} && pnpm exec {push}"), Some("git.push")),
             (format!("cd {proj_s}/sub && pnpm exec hostprobe"), None),
             (
@@ -31677,7 +31882,7 @@ mod tests {
                 Some("git.push"),
             ),
             (format!("cd {empty_s} && pnpm exec {push}"), None),
-            (format!("cd {proj_s} && pnpm exec quiet"), None),
+            (format!("cd {proj_s} && pnpm exec quiet"), pnpm_quiet),
             (format!("cd {proj_s} && pnpm exec nosuchbin"), None),
             (
                 format!("cd {root_s} && pnpm --dir proj exec hostprobe"),
@@ -31687,23 +31892,28 @@ mod tests {
                 format!("cd {root_s} && pnpm --dir=proj exec hostprobe"),
                 Some("git.push"),
             ),
-            (format!("cd {proj_s} && bunx hostprobe"), Some("git.push")),
-            (format!("cd {proj_s} && bun x hostprobe"), Some("git.push")),
-            (format!("cd {proj_s} && bunx echo hi"), Some("git.push")),
-            (format!("cd {proj_s}/sub && bunx echo hi"), Some("git.push")),
+            (format!("cd {proj_s} && bunx hostprobe"), npm_bin),
+            (format!("cd {proj_s} && bun x hostprobe"), npm_bin),
+            (format!("cd {proj_s} && bunx echo hi"), npm_bin),
+            (format!("cd {proj_s}/sub && bunx echo hi"), npm_bin),
             (format!("cd {empty_s} && bunx {push}"), Some("git.push")),
             (
                 format!("cd {empty_s} && bunx --cwd {proj_s} hostprobe"),
-                Some("git.push"),
+                npm_bin,
             ),
-            (
-                format!("cd {root_s} && bunx --cwd=proj hostprobe"),
-                Some("git.push"),
-            ),
+            (format!("cd {root_s} && bunx --cwd=proj hostprobe"), npm_bin),
             (format!("cd {proj_s} && bunx quiet"), None),
         ];
         for (command, want) in cases {
             assert_eq!(kind(&command), want, "{command}");
+        }
+        #[cfg(windows)]
+        {
+            std::fs::write(bins.join("cmdonly.cmd"), "git push origin main\r\n").expect("cmd");
+            let pnpm_cmd = format!("cd {proj_s} && pnpm exec cmdonly");
+            assert_eq!(kind(&pnpm_cmd), Some("git.push"), "{pnpm_cmd}");
+            let bun_cmd = format!("cd {proj_s} && bunx cmdonly");
+            assert_eq!(kind(&bun_cmd), Some("git.push"), "{bun_cmd}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -32124,18 +32334,14 @@ mod tests {
         std::fs::write(runpkg.join(".cargo/config.toml"), runner).expect("runner");
         let run_s = plain_script_path(&runpkg);
         let away_s = plain_script_path(&away);
-        assert_eq!(
-            kind(&format!("cd {run_s} && cargo run -q")),
-            Some("git.push")
-        );
-        assert_eq!(
-            kind(&format!("cd {run_s} && cargo test -q")),
-            Some("git.push")
-        );
+        // This host runs cfg(windows) or cfg(unix), not the other one.
+        let unix_push = if cfg!(unix) { Some("git.push") } else { None };
+        assert_eq!(kind(&format!("cd {run_s} && cargo run -q")), unix_push);
+        assert_eq!(kind(&format!("cd {run_s} && cargo test -q")), unix_push);
         assert_eq!(kind(&format!("cd {run_s} && cargo build -q")), None);
         assert_eq!(
             kind(&format!("cd {run_s} && cargo +stable run -q")),
-            Some("git.push")
+            unix_push
         );
         assert_eq!(kind(&format!("cd {run_s} && cargo +stable build -q")), None);
         assert_eq!(
@@ -32149,16 +32355,13 @@ mod tests {
             kind(&format!(
                 "cd {away_s} && cargo run -q --manifest-path {run_s}/Cargo.toml"
             )),
-            Some("git.push")
+            unix_push
         );
         std::fs::write(child.join("Cargo.toml"), package).expect("child toml");
         std::fs::write(child.join("src/main.rs"), "fn main() {}\n").expect("child main");
         std::fs::write(parent.join(".cargo/config.toml"), runner).expect("parent runner");
         let child_s = plain_script_path(&child);
-        assert_eq!(
-            kind(&format!("cd {child_s} && cargo run -q")),
-            Some("git.push")
-        );
+        assert_eq!(kind(&format!("cd {child_s} && cargo run -q")), unix_push);
         std::fs::create_dir_all(child.join(".cargo")).expect("child cfg");
         std::fs::write(
             child.join(".cargo/config.toml"),
@@ -32187,10 +32390,7 @@ mod tests {
         std::fs::write(lib.join(".cargo/config.toml"), runner).expect("lib runner");
         let lib_s = plain_script_path(&lib);
         assert_eq!(kind(&format!("cd {lib_s} && cargo run -q")), None);
-        assert_eq!(
-            kind(&format!("cd {lib_s} && cargo test -q")),
-            Some("git.push")
-        );
+        assert_eq!(kind(&format!("cd {lib_s} && cargo test -q")), unix_push);
         std::fs::write(lib.join("Cargo.toml"), "[package]\n").expect("nameless");
         assert_eq!(kind(&format!("cd {lib_s} && cargo test -q")), None);
         std::fs::write(
@@ -32202,14 +32402,8 @@ mod tests {
         std::fs::write(ws.join("member/src/main.rs"), "fn main() {}\n").expect("member main");
         std::fs::write(ws.join(".cargo/config.toml"), runner).expect("ws runner");
         let ws_s = plain_script_path(&ws);
-        assert_eq!(
-            kind(&format!("cd {ws_s} && cargo run -q")),
-            Some("git.push")
-        );
-        assert_eq!(
-            kind(&format!("cd {ws_s} && cargo test -q")),
-            Some("git.push")
-        );
+        assert_eq!(kind(&format!("cd {ws_s} && cargo run -q")), unix_push);
+        assert_eq!(kind(&format!("cd {ws_s} && cargo test -q")), unix_push);
         std::fs::write(
             ws.join("Cargo.toml"),
             "[package]\nname = \"root\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"member\"]\n",
@@ -32218,10 +32412,7 @@ mod tests {
         std::fs::create_dir_all(ws.join("src")).expect("ws src");
         std::fs::write(ws.join("src/lib.rs"), "pub fn f() {}\n").expect("ws lib");
         assert_eq!(kind(&format!("cd {ws_s} && cargo run -q")), None);
-        assert_eq!(
-            kind(&format!("cd {ws_s} && cargo test -q")),
-            Some("git.push")
-        );
+        assert_eq!(kind(&format!("cd {ws_s} && cargo test -q")), unix_push);
         let alias = root.join("aliaspkg");
         std::fs::create_dir_all(alias.join("src")).expect("alias src");
         std::fs::create_dir_all(alias.join(".cargo")).expect("alias cfg");
@@ -32274,10 +32465,7 @@ mod tests {
         )
         .expect("runner alias");
         std::fs::remove_file(runpkg.join("build.rs")).ok();
-        assert_eq!(
-            kind(&format!("cd {run_s} && cargo pushy -q")),
-            Some("git.push")
-        );
+        assert_eq!(kind(&format!("cd {run_s} && cargo pushy -q")), unix_push);
         std::fs::write(
             runpkg.join("build.rs"),
             "fn main() {\n    std::process::Command::new(\"git\").arg(\"push\").arg(\"origin\").arg(\"main\").status().ok();\n}\n",
@@ -32316,10 +32504,7 @@ mod tests {
             )),
             None
         );
-        assert_eq!(
-            kind(&format!("cd {run_s} && cargo run -q")),
-            Some("git.push")
-        );
+        assert_eq!(kind(&format!("cd {run_s} && cargo run -q")), unix_push);
         let bench = root.join("benchpkg");
         std::fs::create_dir_all(bench.join("src")).expect("bench src");
         std::fs::create_dir_all(bench.join("benches")).expect("benches");
@@ -32346,10 +32531,7 @@ mod tests {
             "[target.'cfg(unix)']\nrunner = \"git push origin main\"\n",
         )
         .expect("bench runner");
-        assert_eq!(
-            kind(&format!("cd {bench_s} && cargo bench -q")),
-            Some("git.push")
-        );
+        assert_eq!(kind(&format!("cd {bench_s} && cargo bench -q")), unix_push);
         let _ = std::fs::remove_file(bench.join(".cargo/config.toml"));
         std::fs::write(
             bench.join("benches/mark.rs"),
@@ -32411,6 +32593,54 @@ mod tests {
         std::fs::write(sub.join("project.nims"), "exec \"git push origin main\"\n")
             .expect("project nims");
         assert_eq!(kind(&format!("nim c {app_s}")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// This host runs `target.'cfg(windows)'` or `target.'cfg(unix)'`.
+    /// The other section is not the runner.
+    #[test]
+    fn cargo_runner_matches_this_target_cfg() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let root = std::env::temp_dir().join(format!("snapif-host-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::create_dir_all(root.join(".cargo")).expect("cfg");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("main");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .expect("toml");
+        let host = if cfg!(windows) {
+            "cfg(windows)"
+        } else {
+            "cfg(unix)"
+        };
+        let other = if cfg!(windows) {
+            "cfg(unix)"
+        } else {
+            "cfg(windows)"
+        };
+        let show = plain_script_path(&root);
+        let kind = |body: String| {
+            std::fs::write(root.join(".cargo/config.toml"), body).expect("cfg");
+            matched_action(&policy, "Bash", Some(&format!("cd {show} && cargo run -q")))
+                .map(|id| id.0.to_string())
+        };
+        assert_eq!(
+            kind(format!(
+                "[target.'{host}']\nrunner = \"git push origin main\"\n"
+            ))
+            .as_deref(),
+            Some("git.push")
+        );
+        assert_eq!(
+            kind(format!(
+                "[target.'{other}']\nrunner = \"git push origin main\"\n"
+            ))
+            .as_deref(),
+            None
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
