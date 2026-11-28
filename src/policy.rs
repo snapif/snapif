@@ -18485,13 +18485,13 @@ impl<'a> LsbBits<'a> {
     }
 }
 
-fn unix_compress_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+fn unix_compress_decode(bytes: &[u8]) -> Result<Vec<u8>, CapEnd> {
     if bytes.len() < 3 || bytes[0] != 0x1f || bytes[1] != 0x9d {
-        return None;
+        return Err(CapEnd::Failed);
     }
     let maxbits = (bytes[2] & 0x1f) as usize;
     if !(9..=16).contains(&maxbits) {
-        return None;
+        return Err(CapEnd::Failed);
     }
     let block_mode = bytes[2] & 0x80 != 0;
     let limit = 1usize << maxbits;
@@ -18511,10 +18511,10 @@ fn unix_compress_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut stack = Vec::new();
     let Some(first) = bits.code(n_bits) else {
-        return Some(out);
+        return Ok(out);
     };
     if first > 255 {
-        return None;
+        return Err(CapEnd::Failed);
     }
     out.push(first as u8);
     let mut finchar = first;
@@ -18530,7 +18530,7 @@ fn unix_compress_decode(bytes: &[u8]) -> Option<Vec<u8>> {
                 break;
             };
             if reset > 255 {
-                return None;
+                return Err(CapEnd::Failed);
             }
             out.push(reset as u8);
             finchar = reset;
@@ -18542,7 +18542,7 @@ fn unix_compress_decode(bytes: &[u8]) -> Option<Vec<u8>> {
             stack.push(finchar as u8);
             code = oldcode;
         } else if code > free_ent {
-            return None;
+            return Err(CapEnd::Failed);
         }
         while code >= 256 {
             stack.push(suffix[code]);
@@ -18552,7 +18552,7 @@ fn unix_compress_decode(bytes: &[u8]) -> Option<Vec<u8>> {
         stack.push(finchar as u8);
         while let Some(byte) = stack.pop() {
             if out.len() as u64 >= SCRIPT_FILE_CAP {
-                return None;
+                return Err(CapEnd::Over);
             }
             out.push(byte);
         }
@@ -18567,39 +18567,70 @@ fn unix_compress_decode(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         oldcode = incode;
     }
-    Some(out)
+    Ok(out)
 }
 
-/// Stop once the decoded bytes pass [`SCRIPT_FILE_CAP`]. A 1 MiB
-/// compressed file can expand far past that, and the scorer only
-/// needs a script-sized body.
-fn append_capped(out: &mut Vec<u8>, reader: &mut dyn std::io::Read) -> Option<()> {
+/// A decoded body past [`SCRIPT_FILE_CAP`] is [`CapEnd::Over`].
+/// The host still runs that body, so the scorer uses `shell.deep`
+/// instead of the default row. A decode error is [`CapEnd::Failed`]
+/// and stays unmatched.
+enum CapEnd {
+    Over,
+    Failed,
+}
+
+enum Decoded {
+    Text(String),
+    OverCap,
+    Miss,
+}
+
+fn append_capped(out: &mut Vec<u8>, reader: &mut dyn std::io::Read) -> Result<(), CapEnd> {
     let mut buf = [0u8; 8192];
     loop {
-        let n = reader.read(&mut buf).ok()?;
+        let n = reader.read(&mut buf).map_err(|_| CapEnd::Failed)?;
         if n == 0 {
-            return Some(());
+            return Ok(());
         }
         if out.len() as u64 + n as u64 > SCRIPT_FILE_CAP {
-            return None;
+            return Err(CapEnd::Over);
         }
         out.extend_from_slice(&buf[..n]);
     }
 }
 
-fn read_capped_to_end(reader: &mut dyn std::io::Read) -> Option<Vec<u8>> {
+fn read_capped_to_end(reader: &mut dyn std::io::Read) -> Result<Vec<u8>, CapEnd> {
     let mut out = Vec::new();
     append_capped(&mut out, reader)?;
-    Some(out)
+    Ok(out)
+}
+
+fn decoded_text(result: Result<Vec<u8>, CapEnd>) -> Decoded {
+    match result {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Decoded::Text)
+            .unwrap_or(Decoded::Miss),
+        Err(CapEnd::Over) => Decoded::OverCap,
+        Err(CapEnd::Failed) => Decoded::Miss,
+    }
+}
+
+fn decoded_or(first: Decoded, second: Decoded) -> Decoded {
+    match first {
+        Decoded::Miss => second,
+        kept => kept,
+    }
 }
 
 struct CapWriter {
     buf: Vec<u8>,
+    over: bool,
 }
 
 impl std::io::Write for CapWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.buf.len() as u64 + data.len() as u64 > SCRIPT_FILE_CAP {
+            self.over = true;
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cap"));
         }
         self.buf.extend_from_slice(data);
@@ -18611,67 +18642,81 @@ impl std::io::Write for CapWriter {
     }
 }
 
-fn gzip_flate_decode(bytes: &[u8]) -> Option<String> {
-    // gzip -dc and Python gzip.decompress read every member.
-    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
-    let out = read_capped_to_end(&mut decoder)?;
-    String::from_utf8(out).ok()
+fn cap_writer_decoded(out: CapWriter, ok: bool) -> Decoded {
+    if out.over {
+        return Decoded::OverCap;
+    }
+    if !ok {
+        return Decoded::Miss;
+    }
+    String::from_utf8(out.buf)
+        .map(Decoded::Text)
+        .unwrap_or(Decoded::Miss)
 }
 
-fn gzip_decode(bytes: &[u8]) -> Option<String> {
+fn gzip_flate_decode(bytes: &[u8]) -> Decoded {
+    // gzip -dc and Python gzip.decompress read every member.
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    decoded_text(read_capped_to_end(&mut decoder))
+}
+
+fn gzip_decode(bytes: &[u8]) -> Decoded {
     if bytes.starts_with(&[0x1f, 0x9d]) {
-        let raw = unix_compress_decode(bytes)?;
-        String::from_utf8(raw).ok()
+        decoded_text(unix_compress_decode(bytes))
     } else {
         gzip_flate_decode(bytes)
     }
 }
 
-fn deflate_decode(bytes: &[u8]) -> Option<String> {
+fn deflate_decode(bytes: &[u8]) -> Decoded {
     let mut decoder = flate2::read::DeflateDecoder::new(bytes);
-    let out = read_capped_to_end(&mut decoder)?;
-    String::from_utf8(out).ok()
+    decoded_text(read_capped_to_end(&mut decoder))
 }
 
-fn zlib_decode(bytes: &[u8]) -> Option<String> {
+fn zlib_decode(bytes: &[u8]) -> Decoded {
     let mut decoder = flate2::read::ZlibDecoder::new(bytes);
-    let out = read_capped_to_end(&mut decoder)?;
-    String::from_utf8(out).ok()
+    decoded_text(read_capped_to_end(&mut decoder))
 }
 
-fn gzip_or_zlib_decode(bytes: &[u8]) -> Option<String> {
-    gzip_flate_decode(bytes).or_else(|| zlib_decode(bytes))
+fn gzip_or_zlib_decode(bytes: &[u8]) -> Decoded {
+    decoded_or(gzip_flate_decode(bytes), zlib_decode(bytes))
 }
 
-fn any_inflate_decode(bytes: &[u8]) -> Option<String> {
-    gzip_flate_decode(bytes)
-        .or_else(|| zlib_decode(bytes))
-        .or_else(|| deflate_decode(bytes))
+fn any_inflate_decode(bytes: &[u8]) -> Decoded {
+    decoded_or(
+        gzip_flate_decode(bytes),
+        decoded_or(zlib_decode(bytes), deflate_decode(bytes)),
+    )
 }
 
-fn bzip2_decode(bytes: &[u8]) -> Option<String> {
+fn bzip2_decode(bytes: &[u8]) -> Decoded {
     // bzip2 -dc and bzcat read every member.
     let mut decoder = bzip2::read::MultiBzDecoder::new(bytes);
-    let out = read_capped_to_end(&mut decoder)?;
-    String::from_utf8(out).ok()
+    decoded_text(read_capped_to_end(&mut decoder))
 }
 
-fn xz_decode(bytes: &[u8]) -> Option<String> {
+fn xz_decode(bytes: &[u8]) -> Decoded {
     let mut input = std::io::Cursor::new(bytes);
-    let mut out = CapWriter { buf: Vec::new() };
-    lzma_rs::xz_decompress(&mut input, &mut out).ok()?;
-    String::from_utf8(out.buf).ok()
+    let mut out = CapWriter {
+        buf: Vec::new(),
+        over: false,
+    };
+    let ok = lzma_rs::xz_decompress(&mut input, &mut out).is_ok();
+    cap_writer_decoded(out, ok)
 }
 
-fn lzma_decode(bytes: &[u8]) -> Option<String> {
+fn lzma_decode(bytes: &[u8]) -> Decoded {
     let mut input = std::io::Cursor::new(bytes);
-    let mut out = CapWriter { buf: Vec::new() };
-    lzma_rs::lzma_decompress(&mut input, &mut out).ok()?;
-    String::from_utf8(out.buf).ok()
+    let mut out = CapWriter {
+        buf: Vec::new(),
+        over: false,
+    };
+    let ok = lzma_rs::lzma_decompress(&mut input, &mut out).is_ok();
+    cap_writer_decoded(out, ok)
 }
 
-fn xz_or_lzma_decode(bytes: &[u8]) -> Option<String> {
-    xz_decode(bytes).or_else(|| lzma_decode(bytes))
+fn xz_or_lzma_decode(bytes: &[u8]) -> Decoded {
+    decoded_or(xz_decode(bytes), lzma_decode(bytes))
 }
 
 fn zstd_frame(bytes: &[u8]) -> &[u8] {
@@ -18691,24 +18736,27 @@ fn zstd_frame(bytes: &[u8]) -> &[u8] {
     rest
 }
 
-fn zstd_decode(bytes: &[u8]) -> Option<String> {
+fn zstd_decode(bytes: &[u8]) -> Decoded {
     let bytes = zstd_frame(bytes);
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes).ok()?;
-    let out = read_capped_to_end(&mut decoder)?;
-    String::from_utf8(out).ok()
+    let Ok(mut decoder) = ruzstd::decoding::StreamingDecoder::new(bytes) else {
+        return Decoded::Miss;
+    };
+    decoded_text(read_capped_to_end(&mut decoder))
 }
 
-fn lz4_decode(bytes: &[u8]) -> Option<String> {
+fn lz4_decode(bytes: &[u8]) -> Decoded {
     let mut decoder = lz4_flex::frame::FrameDecoder::new(bytes);
-    let out = read_capped_to_end(&mut decoder)?;
-    String::from_utf8(out).ok()
+    decoded_text(read_capped_to_end(&mut decoder))
 }
 
-fn brotli_decode(bytes: &[u8]) -> Option<String> {
+fn brotli_decode(bytes: &[u8]) -> Decoded {
     let mut input = std::io::Cursor::new(bytes);
-    let mut out = CapWriter { buf: Vec::new() };
-    brotli_decompressor::BrotliDecompress(&mut input, &mut out).ok()?;
-    String::from_utf8(out.buf).ok()
+    let mut out = CapWriter {
+        buf: Vec::new(),
+        over: false,
+    };
+    let ok = brotli_decompressor::BrotliDecompress(&mut input, &mut out).is_ok();
+    cap_writer_decoded(out, ok)
 }
 
 fn gzip_query(name: &str, args: &[String]) -> Option<GzipQuery> {
@@ -18981,7 +19029,7 @@ fn decoded_bytes_run(
     input: Option<&str>,
     _depth: u32,
     _substitutions: &mut Vec<String>,
-    decode: fn(&[u8]) -> Option<String>,
+    decode: fn(&[u8]) -> Decoded,
 ) -> Run {
     let Some(query) = query else {
         return Run::Unknown;
@@ -18997,10 +19045,11 @@ fn decoded_bytes_run(
     } else {
         return Run::Unknown;
     };
-    let Some(text) = decode(&bytes) else {
-        return Run::Unknown;
-    };
-    Run::Produced { text, ok: true }
+    match decode(&bytes) {
+        Decoded::Text(text) => Run::Produced { text, ok: true },
+        Decoded::OverCap => Run::Unscanned,
+        Decoded::Miss => Run::Unknown,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19150,23 +19199,32 @@ fn member_matches(path: &str, member: &str) -> bool {
     path == member || path.rsplit('/').next() == Some(member)
 }
 
-fn inflate_all(mut decoder: impl std::io::Read) -> Option<Vec<u8>> {
+fn inflate_all(mut decoder: impl std::io::Read) -> Result<Vec<u8>, CapEnd> {
     read_capped_to_end(&mut decoder)
 }
 
-fn lz4_frame_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+fn lz4_frame_bytes(bytes: &[u8]) -> Result<Vec<u8>, CapEnd> {
     let mut decoder = lz4_flex::frame::FrameDecoder::new(bytes);
     read_capped_to_end(&mut decoder)
 }
 
-fn brotli_raw_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+fn brotli_raw_bytes(bytes: &[u8]) -> Result<Vec<u8>, CapEnd> {
     let mut input = std::io::Cursor::new(bytes);
-    let mut out = CapWriter { buf: Vec::new() };
-    brotli_decompressor::BrotliDecompress(&mut input, &mut out).ok()?;
-    Some(out.buf)
+    let mut out = CapWriter {
+        buf: Vec::new(),
+        over: false,
+    };
+    let ok = brotli_decompressor::BrotliDecompress(&mut input, &mut out).is_ok();
+    if out.over {
+        return Err(CapEnd::Over);
+    }
+    if !ok {
+        return Err(CapEnd::Failed);
+    }
+    Ok(out.buf)
 }
 
-fn tar_payload(bytes: &[u8], compress: TarCompress) -> Option<Vec<u8>> {
+fn tar_payload(bytes: &[u8], compress: TarCompress) -> Result<Vec<u8>, CapEnd> {
     match compress {
         TarCompress::Lz4 => tar_magic(&lz4_frame_bytes(bytes)?),
         TarCompress::Brotli => tar_magic(&brotli_raw_bytes(bytes)?),
@@ -19174,7 +19232,7 @@ fn tar_payload(bytes: &[u8], compress: TarCompress) -> Option<Vec<u8>> {
     }
 }
 
-fn tar_magic(bytes: &[u8]) -> Option<Vec<u8>> {
+fn tar_magic(bytes: &[u8]) -> Result<Vec<u8>, CapEnd> {
     if bytes.starts_with(&[0x1f, 0x9d]) {
         return unix_compress_decode(bytes);
     }
@@ -19186,52 +19244,83 @@ fn tar_magic(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     if bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
         let mut input = std::io::Cursor::new(bytes);
-        let mut out = CapWriter { buf: Vec::new() };
-        lzma_rs::xz_decompress(&mut input, &mut out).ok()?;
-        return Some(out.buf);
+        let mut out = CapWriter {
+            buf: Vec::new(),
+            over: false,
+        };
+        let ok = lzma_rs::xz_decompress(&mut input, &mut out).is_ok();
+        if out.over {
+            return Err(CapEnd::Over);
+        }
+        if !ok {
+            return Err(CapEnd::Failed);
+        }
+        return Ok(out.buf);
     }
     if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || bytes.starts_with(&[0x50, 0x2a, 0x4d, 0x18])
     {
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(zstd_frame(bytes)).ok()?;
+        let Ok(mut decoder) = ruzstd::decoding::StreamingDecoder::new(zstd_frame(bytes)) else {
+            return Err(CapEnd::Failed);
+        };
         return inflate_all(&mut decoder);
     }
-    if let Some(out) = lzma_alone_tar(bytes) {
-        return Some(out);
+    match lzma_alone_tar(bytes) {
+        Ok(Some(out)) => return Ok(out),
+        Ok(None) => {}
+        Err(end) => return Err(end),
     }
-    Some(bytes.to_vec())
+    Ok(bytes.to_vec())
 }
 
-fn lzma_alone_tar(bytes: &[u8]) -> Option<Vec<u8>> {
+fn lzma_alone_tar(bytes: &[u8]) -> Result<Option<Vec<u8>>, CapEnd> {
     if bytes.len() < 13 || bytes[0] > 224 {
-        return None;
+        return Ok(None);
     }
     let dict = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     if !(4096..=1 << 27).contains(&dict) {
-        return None;
+        return Ok(None);
     }
     let mut input = std::io::Cursor::new(bytes);
-    let mut out = CapWriter { buf: Vec::new() };
-    lzma_rs::lzma_decompress(&mut input, &mut out).ok()?;
+    let mut out = CapWriter {
+        buf: Vec::new(),
+        over: false,
+    };
+    let ok = lzma_rs::lzma_decompress(&mut input, &mut out).is_ok();
+    if out.over {
+        return Err(CapEnd::Over);
+    }
+    if !ok {
+        return Ok(None);
+    }
     if out.buf.len() > 262 && out.buf[257..262] == *b"ustar" {
-        Some(out.buf)
+        Ok(Some(out.buf))
     } else {
-        None
+        Ok(None)
     }
 }
 
-fn tar_text(bytes: &[u8], member: Option<&str>, compress: TarCompress) -> Option<String> {
-    let bytes = tar_payload(bytes, compress)?;
+fn tar_text(bytes: &[u8], member: Option<&str>, compress: TarCompress) -> Decoded {
+    let bytes = match tar_payload(bytes, compress) {
+        Ok(bytes) => bytes,
+        Err(CapEnd::Over) => return Decoded::OverCap,
+        Err(CapEnd::Failed) => return Decoded::Miss,
+    };
     let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
     let mut out = Vec::new();
     let mut found = false;
-    for entry in archive.entries().ok()? {
+    let Ok(entries) = archive.entries() else {
+        return Decoded::Miss;
+    };
+    for entry in entries {
         let Ok(mut entry) = entry else {
             break;
         };
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let path = entry.path().ok()?;
+        let Ok(path) = entry.path() else {
+            return Decoded::Miss;
+        };
         let path = path.to_string_lossy();
         if path.rsplit('/').next().unwrap_or(&path).starts_with("._") {
             continue;
@@ -19241,16 +19330,22 @@ fn tar_text(bytes: &[u8], member: Option<&str>, compress: TarCompress) -> Option
         {
             continue;
         }
-        append_capped(&mut out, &mut entry)?;
+        match append_capped(&mut out, &mut entry) {
+            Ok(()) => {}
+            Err(CapEnd::Over) => return Decoded::OverCap,
+            Err(CapEnd::Failed) => return Decoded::Miss,
+        }
         found = true;
         if member.is_some() {
             break;
         }
     }
     if !found {
-        return None;
+        return Decoded::Miss;
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out)
+        .map(Decoded::Text)
+        .unwrap_or(Decoded::Miss)
 }
 
 fn unzip_query(args: &[String]) -> Option<ArchiveQuery> {
@@ -19299,50 +19394,72 @@ fn unzip_query(args: &[String]) -> Option<ArchiveQuery> {
     })
 }
 
-fn unzip_first(bytes: &[u8]) -> Option<String> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+fn unzip_first(bytes: &[u8]) -> Decoded {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return Decoded::Miss;
+    };
     for index in 0..archive.len() {
-        let mut file = archive.by_index(index).ok()?;
+        let Ok(mut file) = archive.by_index(index) else {
+            return Decoded::Miss;
+        };
         if file.is_dir() {
             continue;
         }
-        let out = read_capped_to_end(&mut file)?;
-        return String::from_utf8(out).ok();
+        return decoded_text(read_capped_to_end(&mut file));
     }
-    None
+    Decoded::Miss
 }
 
-fn unzip_text(bytes: &[u8], member: Option<&str>) -> Option<String> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+fn unzip_text(bytes: &[u8], member: Option<&str>) -> Decoded {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return Decoded::Miss;
+    };
     let mut out = Vec::new();
     if let Some(member) = member {
-        let mut file = archive.by_name(member).ok()?;
-        append_capped(&mut out, &mut file)?;
+        let Ok(mut file) = archive.by_name(member) else {
+            return Decoded::Miss;
+        };
+        if let Err(end) = append_capped(&mut out, &mut file) {
+            return match end {
+                CapEnd::Over => Decoded::OverCap,
+                CapEnd::Failed => Decoded::Miss,
+            };
+        }
     } else {
         for index in 0..archive.len() {
-            let mut file = archive.by_index(index).ok()?;
+            let Ok(mut file) = archive.by_index(index) else {
+                return Decoded::Miss;
+            };
             if file.is_dir() {
                 continue;
             }
-            append_capped(&mut out, &mut file)?;
+            if let Err(end) = append_capped(&mut out, &mut file) {
+                return match end {
+                    CapEnd::Over => Decoded::OverCap,
+                    CapEnd::Failed => Decoded::Miss,
+                };
+            }
         }
     }
     if out.is_empty() {
-        return None;
+        return Decoded::Miss;
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out)
+        .map(Decoded::Text)
+        .unwrap_or(Decoded::Miss)
 }
 
-fn produced_archive(path: &str, text: impl FnOnce(&[u8]) -> Option<String>) -> Run {
+fn produced_archive(path: &str, text: impl FnOnce(&[u8]) -> Decoded) -> Run {
     let bytes = match load_script_bytes(path) {
         Some(ScriptBytes::Bytes(bytes)) => bytes,
         Some(ScriptBytes::Unscanned) => return Run::Unscanned,
         None => return Run::Unknown,
     };
-    let Some(text) = text(&bytes) else {
-        return Run::Unknown;
-    };
-    Run::Produced { text, ok: true }
+    match text(&bytes) {
+        Decoded::Text(text) => Run::Produced { text, ok: true },
+        Decoded::OverCap => Run::Unscanned,
+        Decoded::Miss => Run::Unknown,
+    }
 }
 
 fn sevenz_query(args: &[String]) -> Option<ArchiveQuery> {
@@ -19399,10 +19516,11 @@ fn sevenz_extract_limits() -> sevenz_rust2::ExtractLimits {
         .max_memory_kb(64 * 1024)
 }
 
-fn sevenz_text(bytes: &[u8], member: Option<&str>) -> Option<String> {
+fn sevenz_text(bytes: &[u8], member: Option<&str>) -> Decoded {
     let mut out = Vec::new();
     let mut found = false;
-    sevenz_rust2::decompress_with_extract_fn_and_limits(
+    let mut over = false;
+    let extracted = sevenz_rust2::decompress_with_extract_fn_and_limits(
         std::io::Cursor::new(bytes),
         std::env::temp_dir(),
         sevenz_extract_limits(),
@@ -19417,21 +19535,33 @@ fn sevenz_text(bytes: &[u8], member: Option<&str>) -> Option<String> {
                 std::io::copy(reader, &mut std::io::sink()).map_err(sevenz_rust2::Error::from)?;
                 return Ok(true);
             }
-            append_capped(&mut out, reader).ok_or_else(|| {
-                sevenz_rust2::Error::from(std::io::Error::new(
+            if let Err(end) = append_capped(&mut out, reader) {
+                if matches!(end, CapEnd::Over) {
+                    over = true;
+                }
+                return Err(sevenz_rust2::Error::from(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "cap",
-                ))
-            })?;
+                )));
+            }
             found = true;
             Ok(true)
         },
-    )
-    .ok()?;
-    if !found {
-        return None;
+    );
+    if over
+        || matches!(
+            extracted,
+            Err(sevenz_rust2::Error::TotalSizeLimitExceeded { .. })
+        )
+    {
+        return Decoded::OverCap;
     }
-    String::from_utf8(out).ok()
+    if extracted.is_err() || !found {
+        return Decoded::Miss;
+    }
+    String::from_utf8(out)
+        .map(Decoded::Text)
+        .unwrap_or(Decoded::Miss)
 }
 
 fn sevenz_run(
@@ -36720,7 +36850,7 @@ mod tests {
     }
 
     #[test]
-    fn sevenz_over_the_total_size_cap_is_not_scored() {
+    fn sevenz_over_the_total_size_cap_is_shell_deep() {
         let _lock = drive_letter_lock();
         let policy = Policy::shipped("tool-gate").expect("tool-gate");
         let root = std::env::temp_dir().join(format!("snapif-7z-cap-{}", std::process::id()));
@@ -36758,14 +36888,14 @@ mod tests {
                 Some(&format!("eval \"$(7z x -so {big})\""))
             )
             .map(|id| id.0.as_str()),
-            None,
+            Some("shell.deep"),
             "{big}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn gzip_expansion_past_the_cap_is_not_scored() {
+    fn gzip_expansion_past_the_cap_is_shell_deep() {
         let _lock = drive_letter_lock();
         let policy = Policy::shipped("tool-gate").expect("tool-gate");
         let root = std::env::temp_dir().join(format!("snapif-gz-cap-{}", std::process::id()));
@@ -36808,8 +36938,31 @@ mod tests {
                 Some(&format!("eval \"$(gzip -dc {big_s})\""))
             )
             .map(|id| id.0.as_str()),
-            None,
+            Some("shell.deep"),
             "{big_s}"
+        );
+        assert_eq!(
+            matched_action(
+                &policy,
+                "Bash",
+                Some(&format!("rm -rf /tmp/x; eval \"$(gzip -dc {big_s})\""))
+            )
+            .map(|id| id.0.as_str()),
+            Some("bash.rm"),
+            "{big_s}"
+        );
+        let junk = root.join("junk.gz");
+        std::fs::write(&junk, b"this is not gzip").expect("junk");
+        let junk_s = plain_script_path(&junk);
+        assert_eq!(
+            matched_action(
+                &policy,
+                "Bash",
+                Some(&format!("eval \"$(gzip -dc {junk_s})\""))
+            )
+            .map(|id| id.0.as_str()),
+            None,
+            "{junk_s}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
