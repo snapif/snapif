@@ -25796,6 +25796,9 @@ enum OpenCheck {
 }
 
 fn output_open(path: &str) -> OpenCheck {
+    if path == "/dev/null" {
+        return OpenCheck::Ok;
+    }
     match std::fs::metadata(path) {
         Ok(meta) if metadata_is_fifo(&meta) => OpenCheck::Block,
         Ok(meta) if meta.is_dir() => OpenCheck::Fail,
@@ -25811,6 +25814,9 @@ fn output_open(path: &str) -> OpenCheck {
 }
 
 fn read_open(path: &str) -> OpenCheck {
+    if path == "/dev/null" {
+        return OpenCheck::Ok;
+    }
     match std::fs::metadata(path) {
         Err(_) => OpenCheck::Fail,
         Ok(meta) if metadata_is_fifo(&meta) => OpenCheck::Block,
@@ -25838,8 +25844,10 @@ enum PathBody {
 
 fn path_body(path: &str) -> PathBody {
     // Bash has these devices even when this process cannot open them.
-    // A read does not finish, so the substitution is not a script.
+    // A read of /dev/null is immediate EOF. The other four do not finish,
+    // so that substitution is not a script.
     match path {
+        "/dev/null" => return PathBody::Null,
         "/dev/zero" | "/dev/full" | "/dev/random" | "/dev/urandom" => return PathBody::Hang,
         _ => {}
     }
