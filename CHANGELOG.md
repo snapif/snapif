@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.15](https://github.com/snapif/snapif/compare/snapif-v0.2.14...snapif-v0.2.15) (2026-11-29)
+
+
+### Bug Fixes
+
+* score an over-cap decompress as shell.deep ([#320](https://github.com/snapif/snapif/issues/320)) ([d69a105](https://github.com/snapif/snapif/commit/d69a1053cc7aadd8bd5970e2d5dd3296791abf38))
+* score the cargo runner Cargo actually runs ([#323](https://github.com/snapif/snapif/issues/323)) ([1e3c4fe](https://github.com/snapif/snapif/commit/1e3c4fe1e79d2e7ed7847222c011298b12e19582))
+* score the command this host runs ([#322](https://github.com/snapif/snapif/issues/322)) ([8f36797](https://github.com/snapif/snapif/commit/8f367971785bde9633956dcb305fb6ffef91bc19))
+
 ## [0.2.14](https://github.com/snapif/snapif/compare/snapif-v0.2.13...snapif-v0.2.14) (2026-11-26)
 
 
