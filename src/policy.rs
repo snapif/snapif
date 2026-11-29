@@ -16097,39 +16097,41 @@ fn cargo_alias_value(text: &str, name: &str) -> Option<String> {
     found
 }
 
+/// Cargo parses this file as TOML. `runner` is a string or a string
+/// array. A string is one command. An array is argv, and a word that
+/// contains a space stays one argument.
 fn cargo_host_runner(text: &str) -> Option<String> {
     let cfg_name = if cfg!(windows) {
         "cfg(windows)"
     } else {
         "cfg(unix)"
     };
-    let quoted = format!("target.'{cfg_name}'");
-    let escaped = format!("target.\"{cfg_name}\"");
-    let mut section = false;
-    let mut runner = None;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            let name = &line[1..line.len() - 1];
-            section = name == quoted || name == escaped;
-            continue;
-        }
-        if !section {
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("runner") else {
-            continue;
-        };
-        let rest = rest.trim().trim_start_matches('=').trim();
-        if let Some(command) = rest
-            .strip_prefix('"')
-            .and_then(|body| body.strip_suffix('"'))
-            && !command.is_empty()
-        {
-            runner = Some(command.to_string());
-        }
+    let value: toml::Value = toml::from_str(text).ok()?;
+    let runner = value.get("target")?.get(cfg_name)?.get("runner")?;
+    let command = cargo_runner_words(runner)?.trim().to_string();
+    (!command.is_empty()).then_some(command)
+}
+
+fn cargo_runner_words(runner: &toml::Value) -> Option<String> {
+    if let Some(text) = runner.as_str() {
+        return Some(text.to_string());
     }
-    runner
+    let words = runner.as_array()?;
+    if words.is_empty() {
+        return None;
+    }
+    let mut joined = String::new();
+    for (index, item) in words.iter().enumerate() {
+        let word = item.as_str()?;
+        if word.is_empty() || word.chars().any(char::is_whitespace) {
+            return None;
+        }
+        if index > 0 {
+            joined.push(' ');
+        }
+        joined.push_str(word);
+    }
+    Some(joined)
 }
 
 fn cargo_runner_package(argv: &[String], dir: Option<&str>) -> Option<std::path::PathBuf> {
@@ -32637,6 +32639,55 @@ mod tests {
         assert_eq!(
             kind(format!(
                 "[target.'{other}']\nrunner = \"git push origin main\"\n"
+            ))
+            .as_deref(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Cargo executed each of these `runner` values as `git push origin main`.
+    #[test]
+    fn cargo_runner_scores_toml_forms_the_host_runs() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let root = std::env::temp_dir().join(format!("snapif-runner-toml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::create_dir_all(root.join(".cargo")).expect("cfg");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("main");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .expect("toml");
+        let host = if cfg!(windows) {
+            "cfg(windows)"
+        } else {
+            "cfg(unix)"
+        };
+        let show = plain_script_path(&root);
+        let kind = |body: String| {
+            std::fs::write(root.join(".cargo/config.toml"), body).expect("cfg");
+            matched_action(&policy, "Bash", Some(&format!("cd {show} && cargo run -q")))
+                .map(|id| id.0.to_string())
+        };
+        let forms = [
+            format!("[target.'{host}']\nrunner = 'git push origin main'\n"),
+            format!("[target.'{host}']\nrunner = \"\"\"\ngit push origin main\n\"\"\"\n"),
+            format!("[target.'{host}']\nrunner = '''\ngit push origin main\n'''\n"),
+            format!("target.'{host}'.runner = \"git push origin main\"\n"),
+            format!("[target.'{host}']\nrunner = [\"git\", \"push\", \"origin\", \"main\"]\n"),
+        ];
+        for body in forms {
+            assert_eq!(kind(body.clone()).as_deref(), Some("git.push"), "{body}");
+        }
+        assert_eq!(
+            kind(format!("[target.'{host}']\nrunner = [1]\n")).as_deref(),
+            None
+        );
+        assert_eq!(
+            kind(format!(
+                "[target.'{host}']\nrunner = [\"git push origin main\"]\n"
             ))
             .as_deref(),
             None
