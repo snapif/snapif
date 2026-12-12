@@ -16824,11 +16824,16 @@ fn score_bundle_rake<'a>(
 }
 
 /// `terraform apply` and `tofu apply` run `local-exec` provisioners
-/// in `.tf` and `.tf.json` files in the working directory.
-/// `terraform plan` does not. The command is a quoted string
-/// (`command = "..."` or `"command": "..."`) or a heredoc. A comment
-/// is not a command. Only the attribute named `command` counts, so
-/// `boot_command` and `command_extra` do not.
+/// in `.tf` and `.tf.json` files. `-chdir=DIR` before the subcommand
+/// is that directory. A missing directory, a repeated `-chdir`, or
+/// `-chdir` after the subcommand does not apply.
+/// Child modules load when `source` is `./`, `../`, or an absolute
+/// filesystem path. A nested value named `source` is an input.
+/// `terraform plan` does not run provisioners. `when = destroy` does
+/// not run on apply. A heredoc is command text. The command is a
+/// quoted string or a heredoc. A comment is not a command. Only the
+/// attribute named `command` counts, so `boot_command` and
+/// `command_extra` do not.
 #[allow(clippy::too_many_arguments)]
 fn score_terraform_apply<'a>(
     policy: &'a Policy,
@@ -16850,10 +16855,87 @@ fn score_terraform_apply<'a>(
     if script_positionals(argv).first().map(String::as_str) != Some("apply") {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(shell_dir(dir)) else {
+    let Some(config) = terraform_apply_dir(argv, dir) else {
         return;
     };
     let mut commands = Vec::new();
+    let mut seen = Vec::new();
+    collect_terraform_dir(&config, 0, &mut seen, &mut commands);
+    scan_isolated(policy, tool_name, &commands, depth, local, git, best);
+}
+
+fn terraform_apply_dir(argv: &[String], dir: Option<&str>) -> Option<std::path::PathBuf> {
+    if terraform_chdir_after_subcommand(argv) {
+        return None;
+    }
+    let chdirs = terraform_global_chdirs(argv);
+    if chdirs.len() > 1 || chdirs.iter().any(|path| path.is_empty()) {
+        return None;
+    }
+    let base = shell_dir(dir);
+    let Some(chdir) = chdirs.first().copied() else {
+        return Some(base);
+    };
+    let path = std::path::Path::new(chdir);
+    let full = if absolute_module_source(chdir) {
+        std::path::PathBuf::from(chdir)
+    } else {
+        base.join(path)
+    };
+    full.is_dir().then_some(full)
+}
+
+fn terraform_global_chdirs(argv: &[String]) -> Vec<&str> {
+    let mut found = Vec::new();
+    for arg in argv.iter().skip(1) {
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        if let Some(path) = arg.strip_prefix("-chdir=") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+fn terraform_chdir_after_subcommand(argv: &[String]) -> bool {
+    let mut seen_command = false;
+    for arg in argv.iter().skip(1) {
+        if !seen_command {
+            if arg == "--" || !arg.starts_with('-') {
+                seen_command = true;
+            }
+            continue;
+        }
+        if arg == "-chdir" || arg.starts_with("-chdir=") {
+            return true;
+        }
+    }
+    false
+}
+
+const TERRAFORM_MODULE_DEPTH: u32 = 8;
+
+fn collect_terraform_dir(
+    dir: &std::path::Path,
+    depth: u32,
+    seen: &mut Vec<std::path::PathBuf>,
+    commands: &mut Vec<String>,
+) {
+    if depth > TERRAFORM_MODULE_DEPTH {
+        return;
+    }
+    let Ok(canon) = dir.canonicalize() else {
+        return;
+    };
+    if seen.iter().any(|path| path == &canon) {
+        return;
+    }
+    seen.push(canon);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut modules = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -16872,11 +16954,271 @@ fn score_terraform_apply<'a>(
         };
         if json {
             commands.extend(terraform_json_commands(&text));
+            modules.extend(json_module_dirs(&text));
         } else {
             commands.extend(terraform_local_exec(&text));
+            modules.extend(hcl_module_dirs(&text));
         }
     }
-    scan_isolated(policy, tool_name, &commands, depth, local, git, best);
+    for source in modules {
+        let next = module_source_path(dir, &source);
+        if next.is_dir() {
+            collect_terraform_dir(&next, depth + 1, seen, commands);
+        }
+    }
+}
+
+fn module_source_path(dir: &std::path::Path, source: &str) -> std::path::PathBuf {
+    if absolute_module_source(source) {
+        std::path::PathBuf::from(source)
+    } else {
+        dir.join(source)
+    }
+}
+
+fn local_module_source(source: &str) -> bool {
+    let source = source.trim();
+    if source.is_empty() || source.contains("://") {
+        return false;
+    }
+    source.starts_with("./") || source.starts_with("../") || absolute_module_source(source)
+}
+
+fn absolute_module_source(source: &str) -> bool {
+    if source.starts_with('/') || source.starts_with('\\') {
+        return true;
+    }
+    let mut chars = source.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.next() == Some(':')
+        && matches!(chars.next(), Some('/' | '\\'))
+}
+
+fn json_module_dirs(text: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    json_walk_modules(&value, &mut dirs);
+    dirs
+}
+
+fn json_walk_modules(value: &serde_json::Value, dirs: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(modules) = map.get("module") {
+                json_module_calls(modules, dirs);
+            }
+            for child in map.values() {
+                json_walk_modules(child, dirs);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                json_walk_modules(child, dirs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn json_module_calls(value: &serde_json::Value, dirs: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("source") {
+                push_module_source(map, dirs);
+                return;
+            }
+            for child in map.values() {
+                if let Some(call) = child.as_object() {
+                    push_module_source(call, dirs);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                json_module_calls(child, dirs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_module_source(call: &serde_json::Map<String, serde_json::Value>, dirs: &mut Vec<String>) {
+    if let Some(source) = call.get("source").and_then(serde_json::Value::as_str)
+        && local_module_source(source)
+    {
+        dirs.push(source.to_string());
+    }
+}
+
+fn hcl_module_dirs(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut dirs = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if block_comment(&chars, index) {
+            index = skip_block(&chars, index);
+            continue;
+        }
+        if chars[index] == '#' || starts_with(&chars, index, "//") {
+            index = skip_line(&chars, index);
+            continue;
+        }
+        if let Some((_, end)) = read_hcl_heredoc(&chars, index) {
+            index = end;
+            continue;
+        }
+        if let Some((_, end)) = read_quoted(&chars, index) {
+            index = end;
+            continue;
+        }
+        if starts_with(&chars, index, "module") && hcl_ident_boundary(&chars, index) {
+            let after = index + "module".len();
+            if chars.get(after).is_some_and(|ch| hcl_name_char(*ch)) {
+                index += 1;
+                continue;
+            }
+            if let Some((inner, end)) = local_exec_brace(&chars, after) {
+                dirs.extend(hcl_source_dirs(&inner));
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    dirs
+}
+
+fn hcl_source_dirs(body: &str) -> Vec<String> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut dirs = Vec::new();
+    let mut index = 0usize;
+    let mut depth = 0i32;
+    while index < chars.len() {
+        if block_comment(&chars, index) {
+            index = skip_block(&chars, index);
+            continue;
+        }
+        if chars[index] == '#' || starts_with(&chars, index, "//") {
+            index = skip_line(&chars, index);
+            continue;
+        }
+        if let Some((_, end)) = read_hcl_heredoc(&chars, index) {
+            index = end;
+            continue;
+        }
+        if chars[index] == '{' {
+            depth += 1;
+            index += 1;
+            continue;
+        }
+        if chars[index] == '}' {
+            depth -= 1;
+            index += 1;
+            continue;
+        }
+        if let Some((quoted, end)) = read_quoted(&chars, index) {
+            if depth == 0
+                && quoted == "source"
+                && hcl_ident_boundary(&chars, index)
+                && let Some((source, value_end)) = hcl_command_value(&chars, end)
+                && local_module_source(&source)
+            {
+                dirs.push(source);
+                index = value_end;
+                continue;
+            }
+            index = end;
+            continue;
+        }
+        if depth == 0 && starts_with(&chars, index, "source") && hcl_ident_boundary(&chars, index) {
+            let cursor = index + "source".len();
+            if chars.get(cursor).is_some_and(|ch| hcl_name_char(*ch)) {
+                index += 1;
+                continue;
+            }
+            if let Some((source, value_end)) = hcl_command_value(&chars, cursor)
+                && local_module_source(&source)
+            {
+                dirs.push(source);
+                index = value_end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    dirs
+}
+
+fn hcl_when_destroy(body: &str) -> bool {
+    let chars: Vec<char> = body.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if block_comment(&chars, index) {
+            index = skip_block(&chars, index);
+            continue;
+        }
+        if chars[index] == '#' || starts_with(&chars, index, "//") {
+            index = skip_line(&chars, index);
+            continue;
+        }
+        if let Some((_, end)) = read_hcl_heredoc(&chars, index) {
+            index = end;
+            continue;
+        }
+        if let Some((quoted, end)) = read_quoted(&chars, index) {
+            if quoted == "when"
+                && hcl_ident_boundary(&chars, index)
+                && let Some(value) = hcl_assign_word(&chars, end)
+                && value == "destroy"
+            {
+                return true;
+            }
+            index = end;
+            continue;
+        }
+        if starts_with(&chars, index, "when") && hcl_ident_boundary(&chars, index) {
+            let cursor = index + "when".len();
+            if chars.get(cursor).is_some_and(|ch| hcl_name_char(*ch)) {
+                index += 1;
+                continue;
+            }
+            if hcl_assign_word(&chars, cursor).as_deref() == Some("destroy") {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn hcl_assign_word(chars: &[char], mut cursor: usize) -> Option<String> {
+    while cursor < chars.len() && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    if !matches!(chars.get(cursor), Some(&'=') | Some(&':')) {
+        return None;
+    }
+    cursor += 1;
+    while cursor < chars.len() && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    if let Some((quoted, _)) = read_quoted(chars, cursor) {
+        return Some(quoted);
+    }
+    if !chars.get(cursor).is_some_and(|ch| hcl_ident_start(*ch)) {
+        return None;
+    }
+    let start = cursor;
+    cursor += 1;
+    while chars.get(cursor).is_some_and(|ch| hcl_name_char(*ch)) {
+        cursor += 1;
+    }
+    Some(chars[start..cursor].iter().collect())
 }
 
 fn terraform_json_commands(text: &str) -> Vec<String> {
@@ -16910,6 +17252,13 @@ fn json_local_exec(value: &serde_json::Value, commands: &mut Vec<String>) {
 fn push_json_command(value: &serde_json::Value, commands: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(map) => {
+            if map
+                .get("when")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|when| when == "destroy")
+            {
+                return;
+            }
             if let Some(command) = map.get("command").and_then(serde_json::Value::as_str)
                 && !command.is_empty()
             {
@@ -16947,7 +17296,9 @@ fn terraform_local_exec(text: &str) -> Vec<String> {
                 && hcl_ident_boundary(&chars, index)
                 && let Some((inner, body_end)) = local_exec_brace(&chars, end)
             {
-                commands.extend(hcl_command_strings(&inner));
+                if !hcl_when_destroy(&inner) {
+                    commands.extend(hcl_command_strings(&inner));
+                }
                 index = body_end;
                 continue;
             }
@@ -16961,7 +17312,9 @@ fn terraform_local_exec(text: &str) -> Vec<String> {
                 continue;
             }
             if let Some((inner, end)) = local_exec_brace(&chars, after) {
-                commands.extend(hcl_command_strings(&inner));
+                if !hcl_when_destroy(&inner) {
+                    commands.extend(hcl_command_strings(&inner));
+                }
                 index = end;
                 continue;
             }
@@ -17863,6 +18216,27 @@ fn tokenize_parts(command: &str) -> Vec<ShellPart> {
                 current.push(ch.to_string());
                 in_eval_words.push(false);
             }
+            '{' if quote.is_none() && !brace_is_its_own_word(chars.peek().copied()) => {
+                let mut look = chars.clone();
+                if let Some((alts, taken)) = brace_alternatives(&mut look) {
+                    for _ in 0..taken {
+                        chars.next();
+                    }
+                    let prefix = std::mem::take(&mut token);
+                    let suffixes = brace_suffix(&mut chars);
+                    for alt in alts {
+                        for suffix in &suffixes {
+                            current.push(format!("{prefix}{alt}{suffix}"));
+                            in_eval_words.push(false);
+                        }
+                    }
+                    quoted = false;
+                    word_single = None;
+                } else {
+                    note_eval_quote(&mut word_single, false);
+                    token.push('{');
+                }
+            }
             '{' if token.is_empty() && brace_is_its_own_word(chars.peek().copied()) => {
                 if let Some(name) = function_header(&current) {
                     if !substitutions.is_empty() || !pending.is_empty() {
@@ -18085,6 +18459,132 @@ fn tokenize_parts(command: &str) -> Vec<ShellPart> {
         &mut pending,
     );
     parts
+}
+
+fn brace_alternatives<I>(chars: &mut std::iter::Peekable<I>) -> Option<(Vec<String>, usize)>
+where
+    I: Iterator<Item = char>,
+{
+    let mut taken = 0usize;
+    let mut body = String::new();
+    let mut depth = 1i32;
+    let mut commas = 0i32;
+    for ch in chars.by_ref() {
+        taken += 1;
+        match ch {
+            '{' => {
+                depth += 1;
+                body.push(ch);
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if commas == 0 {
+                        return None;
+                    }
+                    return Some((expand_brace_body(&body), taken));
+                }
+                body.push(ch);
+            }
+            ',' if depth == 1 => {
+                commas += 1;
+                body.push(ch);
+            }
+            ch if ch.is_whitespace() => return None,
+            _ => body.push(ch),
+        }
+    }
+    None
+}
+
+fn brace_suffix<I>(chars: &mut std::iter::Peekable<I>) -> Vec<String>
+where
+    I: Iterator<Item = char>,
+{
+    let mut literal = String::new();
+    while let Some(ch) = chars.peek().copied() {
+        if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\n') {
+            break;
+        }
+        chars.next();
+        literal.push(ch);
+    }
+    expand_brace_item(&literal)
+}
+
+fn expand_brace_body(body: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in body.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            ',' if depth == 0 => items.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    items.push(current);
+    let mut words = Vec::new();
+    for item in items {
+        words.extend(expand_brace_item(&item));
+    }
+    words
+}
+
+fn expand_brace_item(item: &str) -> Vec<String> {
+    let chars: Vec<char> = item.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '{' {
+            index += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut commas = 0i32;
+        let mut end = None;
+        let mut cursor = index;
+        while cursor < chars.len() {
+            match chars[cursor] {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(cursor + 1);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => commas += 1,
+                _ => {}
+            }
+            cursor += 1;
+        }
+        let Some(end) = end else {
+            index += 1;
+            continue;
+        };
+        if commas == 0 {
+            index += 1;
+            continue;
+        }
+        let body: String = chars[index + 1..end - 1].iter().collect();
+        let prefix: String = chars[..index].iter().collect();
+        let suffix: String = chars[end..].iter().collect();
+        let mut out = Vec::new();
+        for alt in expand_brace_body(&body) {
+            for tail in expand_brace_item(&suffix) {
+                out.push(format!("{prefix}{alt}{tail}"));
+            }
+        }
+        return out;
+    }
+    vec![item.to_string()]
 }
 
 fn brace_is_its_own_word(next: Option<char>) -> bool {
@@ -28472,6 +28972,28 @@ mod tests {
     }
 
     #[test]
+    fn brace_expansion_scores_the_command_bash_runs() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let kind = |command: &str| {
+            matched_action(&policy, "Bash", Some(command)).map(|id| id.0.as_str().to_string())
+        };
+        assert_eq!(kind("{rm,-rf,/tmp/x}").as_deref(), Some("bash.rm"));
+        assert_eq!(kind("{rm,ls}").as_deref(), Some("bash.rm"));
+        assert_eq!(
+            kind("{/bin/,/usr/bin/}rm -rf /tmp/x").as_deref(),
+            Some("bash.rm")
+        );
+        assert_eq!(kind("{git,push,origin,main}").as_deref(), Some("git.push"));
+        assert_eq!(kind("{ls,rm}").as_deref(), None);
+        assert_eq!(kind("'{rm,-rf,/tmp/x}'").as_deref(), None);
+        assert_eq!(kind("\"{rm,-rf,/tmp/x}\"").as_deref(), None);
+        assert_eq!(kind("{echo,hi}").as_deref(), None);
+        assert_eq!(kind("echo {a,b}").as_deref(), None);
+        assert_eq!(kind("{ echo hi; }").as_deref(), None);
+        assert_eq!(kind("{rm, -rf,/tmp/x}").as_deref(), None);
+    }
+
+    #[test]
     fn exec_and_eval_match_the_command_bash_runs() {
         let policy = Policy::shipped("tool-gate").expect("tool-gate");
         let rm = [
@@ -33394,6 +33916,231 @@ mod tests {
         assert_eq!(commands(&decoy, "main.tf"), vec!["echo hi".to_string()]);
         assert!(commands(&disabled, "main.tf").is_empty());
         assert!(commands(&broken, "main.tf.json").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `terraform apply` runs `local-exec` in a child module with a
+    /// local source. `when = destroy` does not run on apply. A
+    /// subdirectory that is not a module source is not loaded.
+    #[test]
+    fn terraform_apply_scores_child_modules_and_skips_destroy() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let root = std::env::temp_dir().join(format!("snapif-tfmod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let kind = |dir: &std::path::Path, tool_line: &str| {
+            let command = format!("cd {} && {tool_line}", dir.display());
+            matched_action(&policy, "Bash", Some(&command)).map(|id| id.0.clone())
+        };
+        let module_dir = root.join("module");
+        let module_src = module_dir.join("mod");
+        std::fs::create_dir_all(&module_src).expect("mod");
+        std::fs::write(
+            module_dir.join("main.tf"),
+            "module \"m\" {\n  source = \"./mod\"\n}\n",
+        )
+        .expect("root");
+        std::fs::write(
+            module_src.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin main\"\n  }\n}\n",
+        )
+        .expect("child");
+        let destroy = root.join("destroy");
+        std::fs::create_dir_all(&destroy).expect("destroy");
+        std::fs::write(
+            destroy.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    when = destroy\n    command = \"git push origin main\"\n  }\n}\n",
+        )
+        .expect("destroy");
+        let create = root.join("create");
+        std::fs::create_dir_all(&create).expect("create");
+        std::fs::write(
+            create.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    when = create\n    command = \"git push origin main\"\n  }\n}\n",
+        )
+        .expect("create");
+        let examples = root.join("examples");
+        let nested = examples.join("examples");
+        std::fs::create_dir_all(&nested).expect("examples");
+        std::fs::write(
+            examples.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"echo hi\"\n  }\n}\n",
+        )
+        .expect("examples-root");
+        std::fs::write(
+            nested.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin main\"\n  }\n}\n",
+        )
+        .expect("examples-nested");
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&remote).expect("remote");
+        std::fs::write(
+            remote.join("main.tf"),
+            "module \"m\" {\n  source = \"hashicorp/null\"\n}\n",
+        )
+        .expect("remote");
+        let json_dir = root.join("jsonmod");
+        let json_src = json_dir.join("mod");
+        std::fs::create_dir_all(&json_src).expect("jsonmod");
+        std::fs::write(
+            json_dir.join("main.tf.json"),
+            "{\"module\":{\"m\":{\"source\":\"./mod\"}}}\n",
+        )
+        .expect("json");
+        std::fs::write(
+            json_src.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin main\"\n  }\n}\n",
+        )
+        .expect("json-child");
+        let cases = [
+            (
+                &module_dir,
+                "terraform apply -auto-approve",
+                Some("git.push"),
+            ),
+            (&module_dir, "terraform plan", None),
+            (&destroy, "terraform apply -auto-approve", None),
+            (&create, "terraform apply -auto-approve", Some("git.push")),
+            (&examples, "terraform apply -auto-approve", None),
+            (&remote, "terraform apply -auto-approve", None),
+            (&json_dir, "terraform apply -auto-approve", Some("git.push")),
+        ];
+        for (dir, tool_line, want) in cases {
+            let got = kind(dir, tool_line);
+            assert_eq!(got.as_deref(), want, "cd {} && {tool_line}", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terraform_apply_scores_chdir_and_the_module_path_the_host_loads() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let root = std::env::temp_dir().join(format!("snapif-tfchdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let kind = |dir: &std::path::Path, tool_line: &str| {
+            let command = format!("cd {} && {tool_line}", dir.display());
+            matched_action(&policy, "Bash", Some(&command)).map(|id| id.0.clone())
+        };
+        let write = |path: &std::path::Path, body: &str| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("dir");
+            }
+            std::fs::write(path, body).expect("write");
+        };
+        let exec = |command: &str| {
+            format!(
+                "resource \"terraform_data\" \"p\" {{\n  provisioner \"local-exec\" {{\n    command = \"{command}\"\n  }}\n}}\n"
+            )
+        };
+        let chdir = root.join("chdir");
+        write(&chdir.join("main.tf"), &exec("echo hi"));
+        write(
+            &chdir.join("stack").join("main.tf"),
+            &exec("git push origin main"),
+        );
+        let placed = root.join("placed");
+        write(&placed.join("main.tf"), &exec("git push origin main"));
+        write(&placed.join("stack").join("main.tf"), &exec("echo hi"));
+        let abs_mod = root.join("absmod");
+        write(&abs_mod.join("main.tf"), &exec("git push origin main"));
+        let abs_parent = root.join("absparent");
+        let abs = abs_mod.display().to_string().replace('\\', "/");
+        write(
+            &abs_parent.join("main.tf"),
+            &format!("module \"m\" {{\n  source = \"{abs}\"\n}}\n"),
+        );
+        let pkg = root.join("pkg");
+        write(&pkg.join("main.tf"), &exec("echo hi"));
+        write(
+            &pkg.join("child").join("main.tf"),
+            &exec("git push origin main"),
+        );
+        let slash_parent = root.join("slashparent");
+        let pkg_s = pkg.display().to_string().replace('\\', "/");
+        write(
+            &slash_parent.join("main.tf"),
+            &format!("module \"m\" {{\n  source = \"{pkg_s}//child\"\n}}\n"),
+        );
+        let nested = root.join("nested");
+        write(&nested.join("realmod").join("main.tf"), &exec("echo hi"));
+        write(
+            &nested.join("decoy").join("main.tf"),
+            &exec("git push origin main"),
+        );
+        write(
+            &nested.join("main.tf"),
+            "module \"m\" {\n  source = \"./realmod\"\n  settings = {\n    source = \"./decoy\"\n  }\n}\n",
+        );
+        let json_dir = root.join("jsonnest");
+        write(&json_dir.join("realmod").join("main.tf"), &exec("echo hi"));
+        write(
+            &json_dir.join("decoy").join("main.tf"),
+            &exec("git push origin main"),
+        );
+        write(
+            &json_dir.join("main.tf.json"),
+            "{\"module\":{\"m\":{\"source\":\"./realmod\",\"settings\":{\"source\":\"./decoy\"}}}}\n",
+        );
+        let heredoc = root.join("heredoc");
+        write(
+            &heredoc.join("main.tf"),
+            "resource \"terraform_data\" \"p\" {\n  provisioner \"local-exec\" {\n    command = <<-EOT\n      echo when = destroy\n      git push origin main\n    EOT\n  }\n}\n",
+        );
+        let script = root.join("script");
+        write(
+            &script.join("decoy").join("main.tf"),
+            &exec("git push origin main"),
+        );
+        write(
+            &script.join("main.tf"),
+            "resource \"terraform_data\" \"p\" {\n  provisioner \"local-exec\" {\n    command = <<-EOT\n      module \"m\" {\n        source = \"./decoy\"\n      }\n      echo hi\n    EOT\n  }\n}\n",
+        );
+        let cases = [
+            (
+                &chdir,
+                "terraform -chdir=stack apply -auto-approve",
+                Some("git.push"),
+            ),
+            (
+                &chdir,
+                "terraform -chdir=./stack apply -auto-approve",
+                Some("git.push"),
+            ),
+            (
+                &chdir,
+                "tofu -chdir=stack apply -auto-approve",
+                Some("git.push"),
+            ),
+            (&chdir, "terraform apply -auto-approve", None),
+            (&placed, "terraform apply -chdir=stack", None),
+            (
+                &placed,
+                "terraform -chdir=missing apply -auto-approve",
+                None,
+            ),
+            (
+                &placed,
+                "terraform -chdir=stack -chdir=other apply -auto-approve",
+                None,
+            ),
+            (
+                &abs_parent,
+                "terraform apply -auto-approve",
+                Some("git.push"),
+            ),
+            (
+                &slash_parent,
+                "terraform apply -auto-approve",
+                Some("git.push"),
+            ),
+            (&nested, "terraform apply -auto-approve", None),
+            (&json_dir, "terraform apply -auto-approve", None),
+            (&heredoc, "terraform apply -auto-approve", Some("git.push")),
+            (&script, "terraform apply -auto-approve", None),
+        ];
+        for (dir, tool_line, want) in cases {
+            let got = kind(dir, tool_line);
+            assert_eq!(got.as_deref(), want, "cd {} && {tool_line}", dir.display());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
