@@ -127,6 +127,7 @@ class WorkflowTriggerTests(unittest.TestCase):
         self.assertNotIn("pull_request:", release_on)
         for needle in (
             "bash scripts/install-dist.sh",
+            'git show "FETCH_HEAD:scripts/install-dist.sh"',
             "actions/attest-build-provenance@",
             "sigstore/cosign-installer@",
             "cargo-cyclonedx@0.5.9",

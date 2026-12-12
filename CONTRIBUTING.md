@@ -18,7 +18,7 @@ cd snapif
 make check
 ```
 
-`make check` runs format, stealth, clippy, rustdoc, tests, deny (`cargo deny` and `scripts/forbid-deps.sh`), `scripts/test_workflow_triggers.py`, `scripts/test_forbid_deps.py`, `scripts/test_release_please_after_merge.py`, actionlint, and zizmor.
+`make check` runs format, stealth, clippy, rustdoc, tests, deny (`cargo deny` and `scripts/forbid-deps.sh`), `scripts/test_workflow_triggers.py`, `scripts/test_forbid_deps.py`, `scripts/test_release_please_after_merge.py`, `scripts/test_install_dist_extract.py`, actionlint, and zizmor.
 
 CI also runs gitleaks, a 10-second nightly fuzz (`make fuzz`), `cargo publish --dry-run --locked`, and `cargo semver-checks`.
 

@@ -52,4 +52,5 @@ check: ## fmt, stealth, clippy, rustdoc, test, deny, script tests, workflow lint
 	python3 scripts/test_workflow_triggers.py
 	python3 scripts/test_forbid_deps.py
 	python3 scripts/test_release_please_after_merge.py
+	python3 scripts/test_install_dist_extract.py
 	$(MAKE) workflows

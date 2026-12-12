@@ -84,6 +84,7 @@ jobs:
       - run: python3 scripts/test_workflow_triggers.py
       - run: python3 scripts/test_forbid_deps.py
       - run: python3 scripts/test_release_please_after_merge.py
+      - run: python3 scripts/test_install_dist_extract.py
 
   workflows:
     name: Workflows
