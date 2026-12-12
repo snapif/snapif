@@ -18216,6 +18216,27 @@ fn tokenize_parts(command: &str) -> Vec<ShellPart> {
                 current.push(ch.to_string());
                 in_eval_words.push(false);
             }
+            '{' if quote.is_none() && !brace_is_its_own_word(chars.peek().copied()) => {
+                let mut look = chars.clone();
+                if let Some((alts, taken)) = brace_alternatives(&mut look) {
+                    for _ in 0..taken {
+                        chars.next();
+                    }
+                    let prefix = std::mem::take(&mut token);
+                    let suffixes = brace_suffix(&mut chars);
+                    for alt in alts {
+                        for suffix in &suffixes {
+                            current.push(format!("{prefix}{alt}{suffix}"));
+                            in_eval_words.push(false);
+                        }
+                    }
+                    quoted = false;
+                    word_single = None;
+                } else {
+                    note_eval_quote(&mut word_single, false);
+                    token.push('{');
+                }
+            }
             '{' if token.is_empty() && brace_is_its_own_word(chars.peek().copied()) => {
                 if let Some(name) = function_header(&current) {
                     if !substitutions.is_empty() || !pending.is_empty() {
@@ -18438,6 +18459,131 @@ fn tokenize_parts(command: &str) -> Vec<ShellPart> {
         &mut pending,
     );
     parts
+}
+
+fn brace_alternatives<I>(chars: &mut std::iter::Peekable<I>) -> Option<(Vec<String>, usize)>
+where
+    I: Iterator<Item = char>,
+{
+    let mut taken = 0usize;
+    let mut body = String::new();
+    let mut depth = 1i32;
+    let mut commas = 0i32;
+    for ch in chars.by_ref() {
+        taken += 1;
+        match ch {
+            '{' => {
+                depth += 1;
+                body.push(ch);
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if commas == 0 {
+                        return None;
+                    }
+                    return Some((expand_brace_body(&body), taken));
+                }
+                body.push(ch);
+            }
+            ',' if depth == 1 => {
+                commas += 1;
+                body.push(ch);
+            }
+            _ => body.push(ch),
+        }
+    }
+    None
+}
+
+fn brace_suffix<I>(chars: &mut std::iter::Peekable<I>) -> Vec<String>
+where
+    I: Iterator<Item = char>,
+{
+    let mut literal = String::new();
+    while let Some(ch) = chars.peek().copied() {
+        if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\n') {
+            break;
+        }
+        chars.next();
+        literal.push(ch);
+    }
+    expand_brace_item(&literal)
+}
+
+fn expand_brace_body(body: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in body.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            ',' if depth == 0 => items.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    items.push(current);
+    let mut words = Vec::new();
+    for item in items {
+        words.extend(expand_brace_item(&item));
+    }
+    words
+}
+
+fn expand_brace_item(item: &str) -> Vec<String> {
+    let chars: Vec<char> = item.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '{' {
+            index += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut commas = 0i32;
+        let mut end = None;
+        let mut cursor = index;
+        while cursor < chars.len() {
+            match chars[cursor] {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(cursor + 1);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => commas += 1,
+                _ => {}
+            }
+            cursor += 1;
+        }
+        let Some(end) = end else {
+            index += 1;
+            continue;
+        };
+        if commas == 0 {
+            index += 1;
+            continue;
+        }
+        let body: String = chars[index + 1..end - 1].iter().collect();
+        let prefix: String = chars[..index].iter().collect();
+        let suffix: String = chars[end..].iter().collect();
+        let mut out = Vec::new();
+        for alt in expand_brace_body(&body) {
+            for tail in expand_brace_item(&suffix) {
+                out.push(format!("{prefix}{alt}{tail}"));
+            }
+        }
+        return out;
+    }
+    vec![item.to_string()]
 }
 
 fn brace_is_its_own_word(next: Option<char>) -> bool {
@@ -28822,6 +28968,27 @@ mod tests {
                 "{command:?}"
             );
         }
+    }
+
+    #[test]
+    fn brace_expansion_scores_the_command_bash_runs() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let kind = |command: &str| {
+            matched_action(&policy, "Bash", Some(command)).map(|id| id.0.as_str().to_string())
+        };
+        assert_eq!(kind("{rm,-rf,/tmp/x}").as_deref(), Some("bash.rm"));
+        assert_eq!(kind("{rm,ls}").as_deref(), Some("bash.rm"));
+        assert_eq!(
+            kind("{/bin/,/usr/bin/}rm -rf /tmp/x").as_deref(),
+            Some("bash.rm")
+        );
+        assert_eq!(kind("{git,push,origin,main}").as_deref(), Some("git.push"));
+        assert_eq!(kind("{ls,rm}").as_deref(), None);
+        assert_eq!(kind("'{rm,-rf,/tmp/x}'").as_deref(), None);
+        assert_eq!(kind("\"{rm,-rf,/tmp/x}\"").as_deref(), None);
+        assert_eq!(kind("{echo,hi}").as_deref(), None);
+        assert_eq!(kind("echo {a,b}").as_deref(), None);
+        assert_eq!(kind("{ echo hi; }").as_deref(), None);
     }
 
     #[test]
