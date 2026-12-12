@@ -18490,6 +18490,7 @@ where
                 commas += 1;
                 body.push(ch);
             }
+            ch if ch.is_whitespace() => return None,
             _ => body.push(ch),
         }
     }
@@ -28989,6 +28990,7 @@ mod tests {
         assert_eq!(kind("{echo,hi}").as_deref(), None);
         assert_eq!(kind("echo {a,b}").as_deref(), None);
         assert_eq!(kind("{ echo hi; }").as_deref(), None);
+        assert_eq!(kind("{rm, -rf,/tmp/x}").as_deref(), None);
     }
 
     #[test]
