@@ -5,6 +5,38 @@ set -euo pipefail
 
 DIST_VERSION=v0.31.0
 
+extract_zip() {
+  local archive=$1 dest=$2
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$archive" -d "$dest"
+    return
+  fi
+  # windows-2025 Git Bash does not ship unzip.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$archive" "$dest"
+    return
+  fi
+  if command -v python >/dev/null 2>&1; then
+    python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$archive" "$dest"
+    return
+  fi
+  local tar_version
+  tar_version=$(tar --version 2>/dev/null || true)
+  case "$tar_version" in
+    *bsdtar*)
+      tar -xf "$archive" -C "$dest"
+      return
+      ;;
+  esac
+  echo "cannot extract ${archive}: unzip, python, and bsdtar are missing" >&2
+  exit 1
+}
+
+if [ "${1:-}" = "--extract-zip" ]; then
+  extract_zip "$2" "$3"
+  exit 0
+fi
+
 case "$(uname -s)" in
   Linux)
     os=unknown-linux-gnu
@@ -94,7 +126,7 @@ pick_one() {
 }
 
 if [ "$ext" = "zip" ]; then
-  unzip -q "${tmp}/${archive}" -d "$tmp"
+  extract_zip "${tmp}/${archive}" "$tmp"
   bin=$(find "$tmp" -type f -name 'dist.exe' | pick_one)
 else
   tar -xJf "${tmp}/${archive}" -C "$tmp"

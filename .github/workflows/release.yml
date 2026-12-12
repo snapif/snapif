@@ -169,7 +169,15 @@ jobs:
           echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
       - name: Install dist
         shell: bash
-        run: bash scripts/install-dist.sh
+        env:
+          INSTALLER_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The tag checkout still has the installer that called unzip.
+          # The workflow ref extracts that zip without unzip. Use that copy.
+          git fetch --depth 1 origin "$INSTALLER_REF"
+          git show "FETCH_HEAD:scripts/install-dist.sh" > scripts/install-dist.sh
+          bash scripts/install-dist.sh
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
