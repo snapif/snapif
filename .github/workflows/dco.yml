@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,15 +40,15 @@ jobs:
               continue
             fi
             body=$(git log -1 --format='%B' "$sha")
-            if ! printf '%s\n' "$body" | grep -qi '^Signed-off-by:'; then
+            if ! grep -qi '^Signed-off-by:' <<< "$body"; then
               echo "::error::Commit $sha by $author is missing Signed-off-by"
               exit 1
             fi
-            if printf '%s\n' "$body" | grep -qiE '^[[:space:]]*Co-authored-by:.*anthropic\.com'; then
+            if grep -qiE '^[[:space:]]*Co-authored-by:.*anthropic\.com' <<< "$body"; then
               echo "::error::Commit $sha by $author credits an Anthropic co-author. Remove the Co-authored-by trailer."
               exit 1
             fi
-            if printf '%s\n' "$body" | grep -qiE '^[[:space:]]*Claude-Session:'; then
+            if grep -qiE '^[[:space:]]*Claude-Session:' <<< "$body"; then
               echo "::error::Commit $sha by $author contains a Claude-Session trailer. Remove it."
               exit 1
             fi

@@ -17,7 +17,7 @@ allow = [
     "CDLA-Permissive-2.0",
     # libfuzzer-sys in fuzz/. The root check does not see that crate.
     "NCSA",
-    # foldhash 0.2, via serde_json 1.0.154. OSI approved.
+    # foldhash 0.2, via serde_json. OSI approved.
     "Zlib",
     # libbz2-rs-sys, the pure Rust bzip2 decoder.
     "bzip2-1.0.6",
