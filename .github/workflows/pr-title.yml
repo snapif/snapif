@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2
         with:
           egress-policy: audit
       - name: Conventional title
@@ -29,5 +29,5 @@ jobs:
             echo "no pull request title on this event"
             exit 0
           fi
-          printf '%s\n' "$TITLE" | grep -Eq '^(feat|fix|perf|docs|chore|test|ci|refactor|style|build)(\([^)]+\))?!?: '
+          grep -Eq '^(feat|fix|perf|docs|chore|test|ci|refactor|style|build)(\([^)]+\))?!?: ' <<< "$TITLE"
           echo "title ok"
