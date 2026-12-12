@@ -364,7 +364,9 @@ fn check_action(
 /// removes it: `rm` followed by a null and `-rf` matches, and `rm`
 /// followed by a null and `dir` stays `rmdir`. `$'rm'` and `$"rm"`
 /// match too, because bash runs those words as `rm`. An ANSI-C null
-/// ends that word (`$'rm\x00dir'` is `rm`). `echo $'rm'` does not match.
+/// ends that word (`$'rm\x00dir'` is `rm`). An octal escape is one
+/// byte, so `$'\562\555'` is `rm` and `$'\400'` ends the word.
+/// `\u` and `\U` stay Unicode characters. `echo $'rm'` does not match.
 /// `exec rm` and `eval 'rm ...'` match. `trap 'rm ...' EXIT` and
 /// `trap rm EXIT` match too, because bash runs that action when the
 /// signal arrives. The builtin is only the word `trap`. `TRAP`,
@@ -16821,8 +16823,12 @@ fn score_bundle_rake<'a>(
     score_rake(policy, tool_name, &rake_argv, depth, local, git, dir, best);
 }
 
-/// `terraform apply` and `tofu apply` run `local-exec` provisioners.
-/// `terraform plan` does not.
+/// `terraform apply` and `tofu apply` run `local-exec` provisioners
+/// in `.tf` and `.tf.json` files in the working directory.
+/// `terraform plan` does not. The command is a quoted string
+/// (`command = "..."` or `"command": "..."`) or a heredoc. A comment
+/// is not a command. Only the attribute named `command` counts, so
+/// `boot_command` and `command_extra` do not.
 #[allow(clippy::too_many_arguments)]
 fn score_terraform_apply<'a>(
     policy: &'a Policy,
@@ -16850,14 +16856,73 @@ fn score_terraform_apply<'a>(
     let mut commands = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() || path.extension().is_none_or(|ext| ext != "tf") {
+        if !path.is_file() {
             continue;
         }
-        if let Some(text) = load_text(&path.display().to_string()) {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        // `main.tf.json` ends in `.json`. The HCL names end in `.tf`.
+        let json = name.ends_with(".tf.json");
+        if !json && !name.ends_with(".tf") {
+            continue;
+        }
+        let Some(text) = load_text(&path.display().to_string()) else {
+            continue;
+        };
+        if json {
+            commands.extend(terraform_json_commands(&text));
+        } else {
             commands.extend(terraform_local_exec(&text));
         }
     }
     scan_isolated(policy, tool_name, &commands, depth, local, git, best);
+}
+
+fn terraform_json_commands(text: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    json_local_exec(&value, &mut commands);
+    commands
+}
+
+fn json_local_exec(value: &serde_json::Value, commands: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(local) = map.get("local-exec") {
+                push_json_command(local, commands);
+            }
+            for child in map.values() {
+                json_local_exec(child, commands);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                json_local_exec(child, commands);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_json_command(value: &serde_json::Value, commands: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(command) = map.get("command").and_then(serde_json::Value::as_str)
+                && !command.is_empty()
+            {
+                commands.push(command.to_string());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                push_json_command(item, commands);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn terraform_local_exec(text: &str) -> Vec<String> {
@@ -16865,12 +16930,37 @@ fn terraform_local_exec(text: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut index = 0usize;
     while index < chars.len() {
-        if starts_with(&chars, index, "local-exec") {
-            let mut cursor = index + "local-exec".len();
-            while cursor < chars.len() && chars[cursor] != '{' {
-                cursor += 1;
+        if block_comment(&chars, index) {
+            index = skip_block(&chars, index);
+            continue;
+        }
+        if chars[index] == '#' || starts_with(&chars, index, "//") {
+            index = skip_line(&chars, index);
+            continue;
+        }
+        if let Some((_, end)) = read_hcl_heredoc(&chars, index) {
+            index = end;
+            continue;
+        }
+        if let Some((quoted, end)) = read_quoted(&chars, index) {
+            if quoted == "local-exec"
+                && hcl_ident_boundary(&chars, index)
+                && let Some((inner, body_end)) = local_exec_brace(&chars, end)
+            {
+                commands.extend(hcl_command_strings(&inner));
+                index = body_end;
+                continue;
             }
-            if let Some((inner, end)) = balanced(&chars, cursor, '{', '}') {
+            index = end;
+            continue;
+        }
+        if starts_with(&chars, index, "local-exec") && hcl_ident_boundary(&chars, index) {
+            let after = index + "local-exec".len();
+            if chars.get(after).is_some_and(|ch| hcl_name_char(*ch)) {
+                index += 1;
+                continue;
+            }
+            if let Some((inner, end)) = local_exec_brace(&chars, after) {
                 commands.extend(hcl_command_strings(&inner));
                 index = end;
                 continue;
@@ -16881,50 +16971,292 @@ fn terraform_local_exec(text: &str) -> Vec<String> {
     commands
 }
 
+/// `{...}` as HCL reads it. `#`, `//`, and `/* */` are not part of the
+/// body. A `}` inside a string, a comment, or a heredoc does not end it.
+fn hcl_brace_body(chars: &[char], open: usize) -> Option<(String, usize)> {
+    if chars.get(open) != Some(&'{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut inner = String::new();
+    let mut index = open;
+    while index < chars.len() {
+        if depth > 0 {
+            if let Some((_, end)) = read_quoted(chars, index) {
+                inner.extend(chars[index..end].iter());
+                index = end;
+                continue;
+            }
+            if line_comment_any(chars, index) {
+                index = skip_line(chars, index);
+                continue;
+            }
+            if block_comment(chars, index) {
+                index = skip_block(chars, index);
+                continue;
+            }
+            if let Some((_, end)) = read_hcl_heredoc(chars, index)
+                && end > index
+            {
+                inner.extend(chars[index..end].iter());
+                index = end;
+                continue;
+            }
+        }
+        let ch = chars[index];
+        if ch == '{' {
+            depth += 1;
+            if depth > 1 {
+                inner.push(ch);
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((inner, index + 1));
+            }
+            inner.push(ch);
+            index += 1;
+            continue;
+        }
+        if depth > 0 {
+            inner.push(ch);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn local_exec_brace(chars: &[char], mut cursor: usize) -> Option<(String, usize)> {
+    while cursor < chars.len() {
+        if block_comment(chars, cursor) {
+            cursor = skip_block(chars, cursor);
+            continue;
+        }
+        if chars[cursor] == '#' || starts_with(chars, cursor, "//") {
+            cursor = skip_line(chars, cursor);
+            continue;
+        }
+        if let Some((_, end)) = read_quoted(chars, cursor) {
+            cursor = end;
+            continue;
+        }
+        if let Some((_, end)) = read_hcl_heredoc(chars, cursor) {
+            cursor = end;
+            continue;
+        }
+        if chars[cursor] == '{' {
+            return hcl_brace_body(chars, cursor);
+        }
+        cursor += 1;
+    }
+    None
+}
+
 fn hcl_command_strings(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut commands = Vec::new();
     let mut index = 0usize;
     while index < chars.len() {
-        if chars[index] == '#' {
+        if block_comment(&chars, index) {
+            index = skip_block(&chars, index);
+            continue;
+        }
+        if chars[index] == '#' || starts_with(&chars, index, "//") {
             index = skip_line(&chars, index);
             continue;
         }
-        if let Some((_, end)) = read_quoted(&chars, index) {
+        if let Some((quoted, end)) = read_quoted(&chars, index) {
+            if quoted == "command"
+                && hcl_ident_boundary(&chars, index)
+                && let Some((command, value_end)) = hcl_command_value(&chars, end)
+            {
+                push_hcl_command(&mut commands, command);
+                index = value_end;
+                continue;
+            }
             index = end;
             continue;
         }
-        if starts_with(&chars, index, "command")
-            && (index == 0 || !chars[index - 1].is_ascii_alphanumeric())
-        {
-            let mut cursor = index + "command".len();
-            if chars
-                .get(cursor)
-                .is_some_and(|ch| ch.is_ascii_alphanumeric())
-            {
+        if starts_with(&chars, index, "command") && hcl_ident_boundary(&chars, index) {
+            let cursor = index + "command".len();
+            if chars.get(cursor).is_some_and(|ch| hcl_name_char(*ch)) {
                 index += 1;
                 continue;
             }
-            while cursor < chars.len() && chars[cursor].is_whitespace() {
-                cursor += 1;
-            }
-            if chars.get(cursor) == Some(&'=') {
-                cursor += 1;
-                while cursor < chars.len() && chars[cursor].is_whitespace() {
-                    cursor += 1;
-                }
-                if let Some((command, end)) = read_quoted(&chars, cursor)
-                    && !command.is_empty()
-                {
-                    commands.push(command);
-                    index = end;
-                    continue;
-                }
+            if let Some((command, value_end)) = hcl_command_value(&chars, cursor) {
+                push_hcl_command(&mut commands, command);
+                index = value_end;
+                continue;
             }
         }
         index += 1;
     }
     commands
+}
+
+fn push_hcl_command(commands: &mut Vec<String>, command: String) {
+    if !command.is_empty() {
+        commands.push(command);
+    }
+}
+
+fn hcl_command_value(chars: &[char], mut cursor: usize) -> Option<(String, usize)> {
+    while cursor < chars.len() && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    if !matches!(chars.get(cursor), Some(&'=') | Some(&':')) {
+        return None;
+    }
+    cursor += 1;
+    while cursor < chars.len() && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    if let Some((command, end)) = read_quoted(chars, cursor) {
+        return Some((command, end));
+    }
+    read_hcl_heredoc(chars, cursor)
+}
+
+/// Heredoc at `<<` or `<<-`. The result is the text Terraform runs.
+/// `<<-` drops the shortest run of leading whitespace on a non-blank
+/// line. A line that is only the marker, aside from surrounding
+/// whitespace, ends the body. `None` when those characters are not a heredoc.
+fn read_hcl_heredoc(chars: &[char], index: usize) -> Option<(String, usize)> {
+    if !starts_with(chars, index, "<<") {
+        return None;
+    }
+    let mut cursor = index + 2;
+    let strip = if chars.get(cursor) == Some(&'-') {
+        cursor += 1;
+        true
+    } else {
+        false
+    };
+    if !chars.get(cursor).is_some_and(|ch| hcl_ident_start(*ch)) {
+        return None;
+    }
+    let marker_start = cursor;
+    cursor += 1;
+    while chars.get(cursor).is_some_and(|ch| hcl_name_char(*ch)) {
+        cursor += 1;
+    }
+    let marker: Vec<char> = chars[marker_start..cursor].to_vec();
+    while matches!(chars.get(cursor), Some(' ' | '\t')) {
+        cursor += 1;
+    }
+    if chars.get(cursor) == Some(&'\r') {
+        cursor += 1;
+    }
+    if chars.get(cursor) != Some(&'\n') {
+        return None;
+    }
+    cursor += 1;
+    let body_start = cursor;
+    let mut line_start = body_start;
+    let mut found = None;
+    while line_start <= chars.len() {
+        let mut line_end = line_start;
+        while line_end < chars.len() && chars[line_end] != '\n' {
+            line_end += 1;
+        }
+        let mut content_end = line_end;
+        if content_end > line_start && chars[content_end - 1] == '\r' {
+            content_end -= 1;
+        }
+        if heredoc_marker_line(&chars[line_start..content_end], &marker) {
+            found = Some(line_start);
+            break;
+        }
+        if line_end >= chars.len() {
+            return None;
+        }
+        line_start = line_end + 1;
+    }
+    let close_at = found?;
+    let body = strip_heredoc_body(&chars[body_start..close_at], strip);
+    let mut end = close_at;
+    while end < chars.len() && chars[end] != '\n' {
+        end += 1;
+    }
+    if end < chars.len() {
+        end += 1;
+    }
+    Some((body, end))
+}
+
+fn heredoc_marker_line(line: &[char], marker: &[char]) -> bool {
+    let Some(start) = line.iter().position(|ch| !ch.is_whitespace()) else {
+        return false;
+    };
+    let end = line
+        .iter()
+        .rposition(|ch| !ch.is_whitespace())
+        .map_or(start, |index| index + 1);
+    line.get(start..end).is_some_and(|text| text == marker)
+}
+
+fn strip_heredoc_body(chars: &[char], strip: bool) -> String {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for ch in chars {
+        if *ch == '\n' {
+            lines.push(std::mem::take(&mut line));
+            continue;
+        }
+        if *ch != '\r' {
+            line.push(*ch);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if strip {
+        let indent = heredoc_flush_indent(&lines);
+        for line in &mut lines {
+            *line = strip_indent(line, indent);
+        }
+    }
+    lines.join("\n")
+}
+
+/// Shortest leading whitespace on a non-blank line. A blank line does
+/// not pull that count down to zero.
+fn heredoc_flush_indent(lines: &[String]) -> usize {
+    let mut indent = usize::MAX;
+    for line in lines {
+        if line.chars().all(char::is_whitespace) {
+            continue;
+        }
+        let spaces = line.chars().take_while(|ch| ch.is_whitespace()).count();
+        indent = indent.min(spaces);
+    }
+    if indent == usize::MAX { 0 } else { indent }
+}
+
+fn strip_indent(line: &str, indent: usize) -> String {
+    let mut skip = 0usize;
+    for (dropped, ch) in line.chars().enumerate() {
+        if dropped >= indent || !ch.is_whitespace() {
+            break;
+        }
+        skip += ch.len_utf8();
+    }
+    line[skip..].to_string()
+}
+
+fn hcl_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn hcl_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn hcl_ident_boundary(chars: &[char], index: usize) -> bool {
+    index == 0 || !hcl_name_char(chars[index - 1])
 }
 
 fn shell_opt_takes_value(token: &str) -> bool {
@@ -17114,8 +17446,11 @@ fn same_word(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
-/// Bash `$'...'` word. A decoded null ends the word. A raw null in the
-/// source is skipped, because the bash reader deletes it before parsing.
+/// Bash `$'...'` word. A decoded null ends the word, and the rest of
+/// that quote is ignored. A raw null in the source is skipped, because
+/// the bash reader deletes it before parsing. An octal escape is one
+/// byte (`\562\555` is `rm`, `\400` is null). `\u` and `\U` are Unicode
+/// characters and are not reduced to a byte.
 fn read_ansi_c<I>(chars: &mut std::iter::Peekable<I>, token: &mut String)
 where
     I: Iterator<Item = char>,
@@ -17198,7 +17533,8 @@ where
                 chars.next();
                 value = value * 8 + part;
             }
-            return push_ansi_value(token, u64::from(value));
+            // Bash keeps the low eight bits. `\400` is null and ends the word.
+            return push_ansi_value(token, u64::from(value & 0xff));
         }
         _ => {
             token.push('\\');
@@ -27904,6 +28240,8 @@ mod tests {
             "$'rm\\x00dir' --version",
             "$'rm\\000dir' --version",
             "$'rm\\0dir' --version",
+            "$'\\562\\555' -rf /tmp/snapif-audit",
+            "bash -c $'\\562\\555 -rf /tmp/snapif-audit'",
         ];
         for command in rm {
             assert_eq!(
@@ -27934,6 +28272,8 @@ mod tests {
             "$\"r\\m\" --version",
             "$\"rm --version\"",
             "$'rm\\n--version'",
+            "bash -c $'\\400rm -rf /tmp/snapif-audit'",
+            "$'\\u0172m' -rf /tmp/snapif-audit",
         ];
         for command in neither {
             assert!(
@@ -32890,6 +33230,170 @@ mod tests {
         for (command, want) in cases {
             assert_eq!(kind(&command), want, "{command}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `terraform apply` and `tofu apply` run a `local-exec` command
+    /// from a `.tf` or `.tf.json` file. A heredoc is that command. A
+    /// comment is not. `boot_command` is a different attribute.
+    /// `terraform plan` does not run the provisioner.
+    #[test]
+    fn terraform_apply_scores_the_local_exec_the_host_runs() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let root = std::env::temp_dir().join(format!("snapif-tfexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let write = |name: &str, file: &str, body: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).expect("dir");
+            std::fs::write(dir.join(file), body).expect("file");
+            dir
+        };
+        let kind = |dir: &std::path::Path, tool_line: &str| {
+            let command = format!("cd {} && {tool_line}", dir.display());
+            let got = matched_action(&policy, "Bash", Some(&command)).map(|id| id.0.clone());
+            (command, got)
+        };
+        let quote = write(
+            "quote",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin main\"\n  }\n}\n",
+        );
+        let heredoc = write(
+            "heredoc",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = <<-EOT\n    echo }\n    git push origin main\n    EOT\n  }\n}\n",
+        );
+        let json = write(
+            "json",
+            "main.tf.json",
+            "{\n  \"resource\": {\n    \"null_resource\": {\n      \"p\": {\n        \"provisioner\": [\n          {\n            \"local-exec\": {\n              \"command\": \"git push origin main\"\n            }\n          }\n        ]\n      }\n    }\n  }\n}\n",
+        );
+        let colon = write(
+            "colon",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    \"command\": \"git push origin main\"\n  }\n}\n",
+        );
+        let comment = write(
+            "comment",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    // command = \"git push origin main\"\n    /* command = \"git push origin main\" */\n    command = \"echo hi\"\n  }\n}\n",
+        );
+        let brace = write(
+            "brace",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    /* }\n       command = \"git push origin main\"\n    */\n    command = \"git push origin main\"\n  }\n}\n",
+        );
+        let under = write(
+            "under",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    boot_command = \"git push origin main\"\n    boot-command = \"git push origin main\"\n    command_extra = \"git push origin main\"\n    command = \"echo hi\"\n  }\n}\n",
+        );
+        let decoy = write(
+            "decoy",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"echo hi\"\n  }\n}\n",
+        );
+        std::fs::write(
+            decoy.join("payload.json"),
+            "{\"command\": \"git push origin main\"}\n",
+        )
+        .expect("decoy");
+        let both = write(
+            "both",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"echo hi\"\n  }\n}\n",
+        );
+        std::fs::write(
+            both.join("main.tf.json"),
+            "{\"provisioner\":[{\"local-exec\":{\"command\":\"git push origin main\"}}]}\n",
+        )
+        .expect("both");
+        let plain = write(
+            "plain",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = <<EOT\ngit push origin main\nEOT\n  }\n}\n",
+        );
+        let list = write(
+            "list",
+            "main.tf.json",
+            "{\"provisioner\":[{\"local-exec\":[{\"command\":\"git push origin main\"}]}]}\n",
+        );
+        let broken = write("broken", "main.tf.json", "{");
+        let disabled = write(
+            "disabled",
+            "main.tf",
+            "# provisioner \"local-exec\" {\n#   command = \"git push origin main\"\n# }\n/*\nprovisioner \"local-exec\" {\n  command = \"git push origin main\"\n}\n*/\n",
+        );
+        let cases = [
+            (&quote, "terraform apply -auto-approve", Some("git.push")),
+            (&quote, "terraform plan", None),
+            (&heredoc, "terraform apply -auto-approve", Some("git.push")),
+            (&heredoc, "tofu apply -auto-approve", Some("git.push")),
+            (&json, "terraform apply -auto-approve", Some("git.push")),
+            (&colon, "terraform apply -auto-approve", Some("git.push")),
+            (&comment, "terraform apply -auto-approve", None),
+            (&brace, "terraform apply -auto-approve", Some("git.push")),
+            (&under, "terraform apply -auto-approve", None),
+            (&decoy, "terraform apply -auto-approve", None),
+            (&both, "terraform apply -auto-approve", Some("git.push")),
+            (&plain, "terraform apply -auto-approve", Some("git.push")),
+            (&list, "terraform apply -auto-approve", Some("git.push")),
+            (&broken, "terraform apply -auto-approve", None),
+            (&disabled, "terraform apply -auto-approve", None),
+        ];
+        for (dir, tool_line, want) in cases {
+            let (command, got) = kind(dir, tool_line);
+            assert_eq!(got.as_deref(), want, "{command}");
+        }
+        let commands = |dir: &std::path::Path, file: &str| {
+            let text = std::fs::read_to_string(dir.join(file)).expect("read");
+            if file.ends_with(".json") {
+                super::terraform_json_commands(&text)
+            } else {
+                super::terraform_local_exec(&text)
+            }
+        };
+        assert_eq!(
+            commands(&heredoc, "main.tf"),
+            vec!["echo }\ngit push origin main".to_string()]
+        );
+        assert_eq!(
+            commands(&plain, "main.tf"),
+            vec!["git push origin main".to_string()]
+        );
+        let flush = write(
+            "flush",
+            "main.tf",
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = <<-EOT\n    git push origin main\n\n  EOT\n  }\n}\n",
+        );
+        assert_eq!(
+            commands(&flush, "main.tf"),
+            vec!["git push origin main\n".to_string()]
+        );
+        let (command, got) = kind(&flush, "terraform apply -auto-approve");
+        assert_eq!(got.as_deref(), Some("git.push"), "{command}");
+        assert_eq!(commands(&comment, "main.tf"), vec!["echo hi".to_string()]);
+        assert_eq!(commands(&under, "main.tf"), vec!["echo hi".to_string()]);
+        assert_eq!(
+            commands(&brace, "main.tf"),
+            vec!["git push origin main".to_string()]
+        );
+        assert_eq!(
+            commands(&json, "main.tf.json"),
+            vec!["git push origin main".to_string()]
+        );
+        assert_eq!(
+            commands(&list, "main.tf.json"),
+            vec!["git push origin main".to_string()]
+        );
+        assert_eq!(
+            commands(&colon, "main.tf"),
+            vec!["git push origin main".to_string()]
+        );
+        assert_eq!(commands(&decoy, "main.tf"), vec!["echo hi".to_string()]);
+        assert!(commands(&disabled, "main.tf").is_empty());
+        assert!(commands(&broken, "main.tf.json").is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
