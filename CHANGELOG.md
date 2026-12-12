@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.16](https://github.com/snapif/snapif/compare/snapif-v0.2.15...snapif-v0.2.16) (2026-12-12)
+
+
+### Bug Fixes
+
+* score bash octal and terraform local-exec as the host runs them ([#328](https://github.com/snapif/snapif/issues/328)) ([38a1c64](https://github.com/snapif/snapif/commit/38a1c648b7a8f4c157f601296927c828ce0c6c88))
+
 ## [0.2.15](https://github.com/snapif/snapif/compare/snapif-v0.2.14...snapif-v0.2.15) (2026-11-29)
 
 
