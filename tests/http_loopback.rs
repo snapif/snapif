@@ -655,3 +655,30 @@ fn non_success_over_response_cap_is_transport() {
         other => panic!("expected transport, got {other:?}"),
     }
 }
+
+#[test]
+fn success_body_stall_is_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = read_request(&mut stream);
+        let _ =
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n");
+        thread::sleep(Duration::from_secs(3));
+    });
+    let backend = HttpBackend::compatible(
+        Url::parse(&format!("http://127.0.0.1:{port}")).expect("url"),
+        None,
+    )
+    .expect("client");
+    let err = block(backend.evaluate(
+        choice_request(),
+        Instant::now() + Duration::from_millis(400),
+    ))
+    .expect_err("stall");
+    let _ = handle.join();
+    assert!(matches!(err, BackendError::Timeout), "{err:?}");
+}

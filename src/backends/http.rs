@@ -150,6 +150,7 @@ impl Backend for HttpBackend {
             if response.status().is_success() {
                 let bytes = match read_limited(response).await {
                     Ok(bytes) => bytes,
+                    Err(BackendError::Timeout) => return Err(BackendError::Timeout),
                     Err(err) => {
                         let detail = err.to_string();
                         let prefix = format!("HTTP {status}");
@@ -337,11 +338,13 @@ fn retry_delay(
 
 async fn read_limited(mut response: reqwest::Response) -> Result<Vec<u8>, BackendError> {
     let mut buf = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| BackendError::Transport(err.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            BackendError::Timeout
+        } else {
+            BackendError::Transport(err.to_string())
+        }
+    })? {
         if buf.len().saturating_add(chunk.len()) > RESPONSE_CAP {
             return Err(BackendError::Transport("response cap".to_string()));
         }
