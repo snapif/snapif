@@ -16828,7 +16828,8 @@ fn score_bundle_rake<'a>(
 /// is that directory. A missing directory, a repeated `-chdir`, or
 /// `-chdir` after the subcommand does not apply.
 /// Child modules load when `source` is `./`, `../`, or an absolute
-/// filesystem path. A nested value named `source` is an input.
+/// filesystem path. A module already present under `.terraform/modules`
+/// is read too. A nested value named `source` is an input.
 /// `terraform plan` does not run provisioners. `apply -refresh-only`
 /// does not either. `when = destroy` runs on `terraform destroy` and
 /// `apply -destroy`, and not on a normal apply. A heredoc is command
@@ -16868,7 +16869,18 @@ fn score_terraform_apply<'a>(
     let destroy_run = sub == Some("destroy") || terraform_switch(argv, "-destroy");
     let mut commands = Vec::new();
     let mut seen = Vec::new();
-    collect_terraform_dir(&config, 0, &mut seen, &mut commands, destroy_run);
+    let Ok(root) = config.canonicalize() else {
+        return;
+    };
+    collect_terraform_dir(
+        &config,
+        0,
+        &mut seen,
+        &mut commands,
+        destroy_run,
+        &root,
+        false,
+    );
     scan_isolated(policy, tool_name, &commands, depth, local, git, best);
 }
 
@@ -16943,6 +16955,8 @@ fn collect_terraform_dir(
     seen: &mut Vec<std::path::PathBuf>,
     commands: &mut Vec<String>,
     destroy_run: bool,
+    root: &std::path::Path,
+    installed: bool,
 ) {
     if depth > TERRAFORM_MODULE_DEPTH {
         return;
@@ -16950,6 +16964,11 @@ fn collect_terraform_dir(
     let Ok(canon) = dir.canonicalize() else {
         return;
     };
+    // A module under `.terraform/modules` stays inside the apply directory.
+    // A root `source` of `./`, `../`, or an absolute path is not this check.
+    if installed && !canon.starts_with(root) {
+        return;
+    }
     if seen.iter().any(|path| path == &canon) {
         return;
     }
@@ -16960,7 +16979,15 @@ fn collect_terraform_dir(
     let mut modules = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if installed {
+            // Do not follow a link to a `.tf` file outside the apply directory.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_file() || kind.is_symlink() {
+                continue;
+            }
+        } else if !path.is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -16984,8 +17011,49 @@ fn collect_terraform_dir(
     }
     for source in modules {
         let next = module_source_path(dir, &source);
-        if next.is_dir() {
-            collect_terraform_dir(&next, depth + 1, seen, commands, destroy_run);
+        let enter = if installed {
+            next.canonicalize()
+                .is_ok_and(|canon| canon.starts_with(root))
+        } else {
+            next.is_dir()
+        };
+        if enter {
+            collect_terraform_dir(
+                &next,
+                depth + 1,
+                seen,
+                commands,
+                destroy_run,
+                root,
+                installed,
+            );
+        }
+    }
+    // `terraform init` already unpacked remote modules here. Do not fetch.
+    if depth == 0 {
+        let installed_root = dir.join(".terraform").join("modules");
+        let inside = installed_root
+            .canonicalize()
+            .is_ok_and(|canon| canon.starts_with(root));
+        if inside && let Ok(entries) = std::fs::read_dir(&installed_root) {
+            for entry in entries.flatten() {
+                // `file_type` does not follow a symlink or junction.
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if !kind.is_dir() || kind.is_symlink() {
+                    continue;
+                }
+                collect_terraform_dir(
+                    &entry.path(),
+                    depth + 1,
+                    seen,
+                    commands,
+                    destroy_run,
+                    root,
+                    true,
+                );
+            }
         }
     }
 }
@@ -34031,6 +34099,186 @@ mod tests {
             assert_eq!(got.as_deref(), want, "cd {} && {tool_line}", dir.display());
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A module already downloaded under `.terraform/modules` is scored.
+    /// The root `local-exec` is still scored. The git URL is not fetched.
+    #[test]
+    fn terraform_apply_scores_a_downloaded_module() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let root = std::env::temp_dir().join(format!("snapif-tfdownload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let child = root.join(".terraform").join("modules").join("child");
+        std::fs::create_dir_all(&child).expect("child");
+        std::fs::write(
+            root.join("main.tf"),
+            "module \"child\" {\n  source = \"git::https://example.invalid/mod.git\"\n}\n\nresource \"null_resource\" \"root\" {\n  provisioner \"local-exec\" {\n    command = \"echo hi\"\n  }\n}\n",
+        )
+        .expect("root");
+        std::fs::write(
+            child.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin main\"\n  }\n}\n",
+        )
+        .expect("downloaded");
+        let command = format!("cd {} && terraform apply -auto-approve", root.display());
+        assert_eq!(
+            matched_action(&policy, "Bash", Some(&command)).map(|id| id.0.as_str()),
+            Some("git.push"),
+            "{command}"
+        );
+        let mut commands = Vec::new();
+        let canon = root.canonicalize().expect("root");
+        super::collect_terraform_dir(
+            &root,
+            0,
+            &mut Vec::new(),
+            &mut commands,
+            false,
+            &canon,
+            false,
+        );
+        assert_eq!(
+            commands,
+            vec!["echo hi".to_string(), "git push origin main".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A downloaded module cannot name a directory outside the apply root.
+    /// A `../` or absolute `source` that stays inside is still read. A
+    /// symlink under `.terraform/modules`, including a linked `.tf` file,
+    /// is not followed. A root module `source` of `../` is still read.
+    #[test]
+    fn terraform_apply_keeps_a_downloaded_module_inside_the_root() {
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let base = std::env::temp_dir().join(format!("snapif-tfinside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let apply = base.join("apply");
+        let outside = base.join("outside");
+        let inside = apply.join("inside");
+        let kept = apply.join("kept");
+        let abskept = apply.join("abskept");
+        let child = apply.join(".terraform").join("modules").join("child");
+        let nest = child.join("nest");
+        std::fs::create_dir_all(&nest).expect("nest");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::create_dir_all(&inside).expect("inside");
+        std::fs::create_dir_all(&kept).expect("kept");
+        std::fs::create_dir_all(&abskept).expect("abskept");
+        let outside_abs = outside.display().to_string().replace('\\', "/");
+        let abskept_abs = abskept.display().to_string().replace('\\', "/");
+        std::fs::write(
+            apply.join("main.tf"),
+            "module \"child\" {\n  source = \"git::https://example.invalid/mod.git\"\n}\n\nresource \"null_resource\" \"root\" {\n  provisioner \"local-exec\" {\n    command = \"echo hi\"\n  }\n}\n",
+        )
+        .expect("root");
+        std::fs::write(
+            child.join("main.tf"),
+            format!(
+                "module \"abs\" {{\n  source = \"{outside_abs}\"\n}}\nmodule \"up\" {{\n  source = \"../../../../outside\"\n}}\nmodule \"nest\" {{\n  source = \"./nest\"\n}}\nmodule \"kept\" {{\n  source = \"../../../kept\"\n}}\nmodule \"abskept\" {{\n  source = \"{abskept_abs}\"\n}}\n"
+            ),
+        )
+        .expect("child");
+        std::fs::write(
+            nest.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin main\"\n  }\n}\n",
+        )
+        .expect("nest");
+        let outside_tf = "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin outside\"\n  }\n}\n";
+        std::fs::write(outside.join("main.tf"), outside_tf).expect("outside");
+        std::fs::write(
+            inside.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin inside\"\n  }\n}\n",
+        )
+        .expect("inside");
+        std::fs::write(
+            kept.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin kept\"\n  }\n}\n",
+        )
+        .expect("kept");
+        std::fs::write(
+            abskept.join("main.tf"),
+            "resource \"null_resource\" \"p\" {\n  provisioner \"local-exec\" {\n    command = \"git push origin abskept\"\n  }\n}\n",
+        )
+        .expect("abskept");
+        let link = apply.join(".terraform").join("modules").join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&inside, &link).expect("symlink");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&inside, &link).is_err() {
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/c",
+                        "mklink",
+                        "/J",
+                        &link.display().to_string(),
+                        &inside.display().to_string(),
+                    ])
+                    .status()
+                    .expect("mklink");
+                assert!(status.success(), "junction {link:?}");
+            }
+        }
+        let escape = child.join("escape.tf");
+        let outside_main = outside.join("main.tf");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_main, &escape).expect("escape symlink");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside_main, &escape).is_err() {
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/c",
+                        "mklink",
+                        &escape.display().to_string(),
+                        &outside_main.display().to_string(),
+                    ])
+                    .status()
+                    .expect("mklink");
+                assert!(status.success(), "file symlink {escape:?}");
+            }
+        }
+        let rel = base.join("rel");
+        std::fs::create_dir_all(&rel).expect("rel");
+        std::fs::write(
+            rel.join("main.tf"),
+            "module \"m\" {\n  source = \"../outside\"\n}\n",
+        )
+        .expect("rel");
+        let command = format!("cd {} && terraform apply -auto-approve", apply.display());
+        assert_eq!(
+            matched_action(&policy, "Bash", Some(&command)).map(|id| id.0.as_str()),
+            Some("git.push"),
+            "{command}"
+        );
+        let mut commands = Vec::new();
+        let canon = apply.canonicalize().expect("apply");
+        super::collect_terraform_dir(
+            &apply,
+            0,
+            &mut Vec::new(),
+            &mut commands,
+            false,
+            &canon,
+            false,
+        );
+        assert_eq!(
+            commands,
+            vec![
+                "echo hi".to_string(),
+                "git push origin main".to_string(),
+                "git push origin kept".to_string(),
+                "git push origin abskept".to_string(),
+            ]
+        );
+        let rel_command = format!("cd {} && terraform apply -auto-approve", rel.display());
+        assert_eq!(
+            matched_action(&policy, "Bash", Some(&rel_command)).map(|id| id.0.as_str()),
+            Some("git.push"),
+            "{rel_command}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
