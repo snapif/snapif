@@ -38706,6 +38706,17 @@ mod tests {
     }
 
     #[test]
+    fn sevenz_extract_limits_match_the_script_cap() {
+        assert_eq!(
+            super::sevenz_extract_limits(),
+            sevenz_rust2::ExtractLimits::new()
+                .max_total_size(super::SCRIPT_FILE_CAP)
+                .max_entries(1_024)
+                .max_memory_kb(64 * 1024)
+        );
+    }
+
+    #[test]
     fn sevenz_over_the_total_size_cap_is_shell_deep() {
         let _lock = drive_letter_lock();
         let policy = Policy::shipped("tool-gate").expect("tool-gate");
