@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.17](https://github.com/snapif/snapif/compare/snapif-v0.2.16...snapif-v0.2.17) (2026-12-21)
+
+
+### Bug Fixes
+
+* classify a stalled HTTP body as a timeout ([#344](https://github.com/snapif/snapif/issues/344)) ([2e03872](https://github.com/snapif/snapif/commit/2e038727faf75ac3ccfb39d3e3d12011c1f39467))
+* score local-exec in a module terraform already downloaded ([#339](https://github.com/snapif/snapif/issues/339)) ([487db2a](https://github.com/snapif/snapif/commit/487db2a931a0bafc0cc415ec3f5d87e8362afbed))
+
 ## [0.2.16](https://github.com/snapif/snapif/compare/snapif-v0.2.15...snapif-v0.2.16) (2026-12-12)
 
 
