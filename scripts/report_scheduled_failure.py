@@ -354,8 +354,20 @@ def execute(actions: list[dict], repo: str, run) -> None:
 
 
 def gh(argv: list[str]) -> str:
+    raw = os.environ.get("SNAPIF_GH", "").strip()
+    if raw:
+        prefix = json.loads(raw)
+        if (
+            not isinstance(prefix, list)
+            or not prefix
+            or not all(isinstance(part, str) and part for part in prefix)
+        ):
+            raise SystemExit("SNAPIF_GH must be a JSON list of strings")
+        command = [*prefix, *argv]
+    else:
+        command = ["gh", *argv]
     result = subprocess.run(
-        ["gh", *argv], check=False, capture_output=True, text=True
+        command, check=False, capture_output=True, text=True
     )
     if result.returncode != 0:
         sys.stderr.write(result.stderr)

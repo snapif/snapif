@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -683,6 +684,7 @@ class ScheduledFailureTests(unittest.TestCase):
             gh.chmod(0o755)
             env = os.environ.copy()
             env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            env["SNAPIF_GH"] = json.dumps([sys.executable, str(gh)])
             env["GH_LOG"] = str(log)
             env["REPO"] = "snapif/snapif"
             env["RUN_ID"] = "99"
