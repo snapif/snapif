@@ -2558,4 +2558,16 @@ mod hook_stdin {
             "hook input too large"
         );
     }
+
+    /// `read` returning `ErrorKind::Other` is not a hook body.
+    #[test]
+    fn a_read_error_is_invalid_json() {
+        struct Boom;
+        impl std::io::Read for Boom {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        assert_eq!(read_capped(Boom, 4).expect_err("read"), "invalid json");
+    }
 }

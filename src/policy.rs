@@ -28485,6 +28485,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A `.js` file whose JScript `\147` is `g` scores `git.push`.
+    /// The same script as UTF-16 BE with a `FE FF` BOM does too.
+    #[test]
+    fn wsh_js_file_octal_and_utf16_be_is_git_push() {
+        struct TempRoot(std::path::PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TempRoot(std::env::temp_dir().join(format!(
+            "snapif-wsh-octal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(&root.0).expect("dir");
+        let script = "new ActiveXObject('WScript.Shell').Run('\\147it push origin main');\n";
+        let policy = Policy::shipped("tool-gate").expect("tool-gate");
+        let (plain, encoded) = {
+            let write = |name: &str, body: &[u8]| {
+                let path = root.0.join(name);
+                std::fs::write(&path, body).expect(name);
+                path.display().to_string()
+            };
+            let plain = write("octal.js", script.as_bytes());
+            let mut wide = vec![0xFE, 0xFF];
+            for unit in script.encode_utf16() {
+                wide.extend_from_slice(&unit.to_be_bytes());
+            }
+            let encoded = write("octal-be.js", &wide);
+            (plain, encoded)
+        };
+        let score = |file: &str| {
+            let command = format!("cscript //nologo {file}");
+            matched_action(&policy, "Bash", Some(&command)).map(|id| id.0.to_string())
+        };
+        let plain_hit = score(&plain);
+        let encoded_hit = score(&encoded);
+        drop(root);
+        assert_eq!(plain_hit.as_deref(), Some("git.push"), "{plain}");
+        assert_eq!(encoded_hit.as_deref(), Some("git.push"), "{encoded}");
+    }
+
     fn nested_js_eval(inner: &str, layers: u32) -> String {
         let mut body = inner.to_string();
         for _ in 0..layers {
