@@ -4367,15 +4367,53 @@ fn hook_sends_a_large_tool_input_once() {
     let _ = fs::remove_dir_all(dir);
 }
 
+fn bash_win(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn wsl_bash() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    std::process::Command::new("bash")
+        .args(["-c", "uname -s"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "Linux")
+}
+
+/// The `bash` on PATH. WSL needs `/mnt/<drive>/...` to open the script.
+/// Git Bash opens `C:/...`. Linux keeps the path.
+fn bash_script(path: &str) -> String {
+    let text = bash_win(path);
+    if wsl_bash() && text.len() >= 3 && text.as_bytes()[1] == b':' {
+        let drive = text.as_bytes()[0].to_ascii_lowercase() as char;
+        return format!("/mnt/{drive}{}", &text[2..]);
+    }
+    text
+}
+
+fn bash_action(script: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(script)
+        .env("SNAPIF_BIN", env!("CARGO_BIN_EXE_snapif"))
+        .env("SNAPIF_BACKEND", "fake");
+    if wsl_bash() {
+        cmd.env("WSLENV", "SNAPIF_BIN/p:SNAPIF_BACKEND");
+    }
+    cmd
+}
+
 #[test]
 fn action_wrapper_fails_a_missing_call_and_an_escalate() {
-    let script = format!("{}/scripts/snapif-action.sh", env!("CARGO_MANIFEST_DIR"));
-    let missing = std::process::Command::new("bash")
-        .arg(&script)
+    let script = bash_script(&format!(
+        "{}/scripts/snapif-action.sh",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    let missing = bash_action(&script)
         .arg("gate")
         .arg("")
-        .env("SNAPIF_BIN", env!("CARGO_BIN_EXE_snapif"))
-        .env("SNAPIF_BACKEND", "fake")
         .output()
         .expect("run");
     assert_ne!(missing.status.code(), Some(0));
@@ -4386,11 +4424,8 @@ fn action_wrapper_fails_a_missing_call_and_an_escalate() {
         r#"{"action_id":"tag","name":"tag","args":{},"trusted":{},"untrusted":null}"#,
     )
     .expect("write");
-    let escalated = std::process::Command::new("bash")
-        .arg(&script)
-        .args(["gate", call.to_str().unwrap(), "", ""])
-        .env("SNAPIF_BIN", env!("CARGO_BIN_EXE_snapif"))
-        .env("SNAPIF_BACKEND", "fake")
+    let escalated = bash_action(&script)
+        .args(["gate", &bash_win(call.to_str().unwrap()), "", ""])
         .output()
         .expect("run");
     let _ = fs::remove_file(&call);
@@ -4404,13 +4439,24 @@ fn action_wrapper_fails_a_missing_call_and_an_escalate() {
 
 #[test]
 fn action_wrapper_rejects_a_version_that_is_not_a_crate_version() {
-    let script = format!("{}/scripts/snapif-action.sh", env!("CARGO_MANIFEST_DIR"));
+    let script = bash_script(&format!(
+        "{}/scripts/snapif-action.sh",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    // WSL's bash.exe splits an unquoted `;` on the Windows command line.
+    // The bad version lives in a script file, which bash reads as source.
+    let wrapper =
+        std::env::temp_dir().join(format!("snapif-act-version-{}.sh", std::process::id()));
+    fs::write(
+        &wrapper,
+        format!("#!/bin/bash\nexec {script} gate call.json \"\" \"\" \"\" \"\" '1.2;rm'\n"),
+    )
+    .expect("wrapper");
     let output = std::process::Command::new("bash")
-        .arg(&script)
-        .args(["gate", "call.json", "", "", "", "", "1.2;rm"])
-        .env("SNAPIF_BIN", env!("CARGO_BIN_EXE_snapif"))
+        .arg(bash_script(wrapper.to_str().expect("wrapper path")))
         .output()
         .expect("run");
+    let _ = fs::remove_file(&wrapper);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
@@ -5516,7 +5562,9 @@ fn hook_print_settings_does_not_read_stdin() {
     assert!(stdout.contains("SNAPIF_LOG="), "{stdout}");
     assert!(stdout.contains("snapif-hook.jsonl"), "{stdout}");
     let here = std::env::current_dir().expect("cwd");
-    assert!(stdout.contains(&here.display().to_string()), "{stdout}");
+    let shown = serde_json::to_string(&here.display().to_string()).expect("json");
+    let shown = shown.trim_matches('"');
+    assert!(stdout.contains(shown), "{stdout}");
     assert!(!stdout.contains("permissionDecision"), "{stdout}");
 }
 
