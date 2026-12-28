@@ -18,6 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "install-dist.sh"
 
 
+def _interpreter_path(path: Path) -> str:
+    text = str(path.resolve())
+    if os.name == "nt":
+        return text.replace("\\", "/")
+    return text
+
+
 def _tool_path(*names: str) -> str:
     bindir = Path(tempfile.mkdtemp(prefix="snapif-dist-path-"))
     bash = shutil.which("bash")
@@ -48,13 +55,17 @@ class InstallDistExtractTests(unittest.TestCase):
             dest = root / "out"
             dest.mkdir()
             env = share_with_bash({**os.environ, "PATH": path}, "PATH")
+            # bash opens the script. The python on PATH is this
+            # interpreter, so the zip and the output directory stay
+            # paths that interpreter can open. WSL bash_path() would
+            # hand it /mnt/<drive>/..., which Windows CPython cannot.
             result = subprocess.run(
                 [
                     "bash",
                     bash_path(SCRIPT),
                     "--extract-zip",
-                    bash_path(archive),
-                    bash_path(dest),
+                    _interpreter_path(archive),
+                    _interpreter_path(dest),
                 ],
                 check=False,
                 capture_output=True,
